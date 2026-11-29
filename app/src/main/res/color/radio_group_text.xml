@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 聚焦/选中时是橙底，字必须转深色才看得清 -->
+    <item android:state_focused="true" android:color="@color/on_accent" />
+    <item android:state_selected="true" android:color="@color/on_accent" />
+    <item android:color="@color/text_body" />
+</selector>

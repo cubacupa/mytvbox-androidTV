@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 电视机预览的聚焦反馈。显隐由代码 setOnFocusChangeListener 控制，
+     所以这里不能用 selector 的 state_focused（本 View 自身不聚焦，永远命中不到），
+     固定画出来即可：淡橙提亮 + 醒目橙边。 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#18FF8A3D" />
+            <corners android:radius="6dp" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="@android:color/transparent" />
+            <corners android:radius="6dp" />
+            <stroke
+                android:width="4dp"
+                android:color="#FF8A3D" />
+        </shape>
+    </item>
+</layer-list>

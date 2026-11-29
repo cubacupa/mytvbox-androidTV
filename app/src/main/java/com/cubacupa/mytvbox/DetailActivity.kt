@@ -1,0 +1,606 @@
+package com.cubacupa.mytvbox
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Rect
+import android.os.Bundle
+import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.RecyclerView
+import coil.load
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Headers
+
+/**
+ * 详情页：海报 + 简介 + 多线路切换 + 选集。
+ * 先用列表数据秒开，再拉 detail 补全；当前站点拿不到播放源时自动全站搜源，
+ * 把可用来源铺进同一个选集区让用户挑。
+ */
+class DetailActivity : AppCompatActivity() {
+
+    companion object {
+        private var pending: Pending? = null
+
+        data class Pending(val cfg: TvConfig?, val site: Site, val vod: Vod)
+
+        fun open(ctx: Context, cfg: TvConfig?, site: Site, vod: Vod) {
+            pending = Pending(cfg, site, vod)
+            ctx.startActivity(Intent(ctx, DetailActivity::class.java))
+        }
+    }
+
+    private lateinit var poster: ImageView
+    private lateinit var backdrop: ImageView
+    private lateinit var title: TextView
+    private lateinit var meta: TextView
+    private lateinit var desc: TextView
+    private lateinit var tagRow: LinearLayout
+    private lateinit var lineRow: LinearLayout
+    private lateinit var lineLabel: TextView
+    private lateinit var epTitle: TextView
+    private lateinit var epGrid: RecyclerView
+    private lateinit var status: TextView
+    private lateinit var playBtn: TextView
+
+    private var cfg: TvConfig? = null
+    private var site: Site? = null
+    private var vod: Vod? = null
+    /** detail 回来后的完整数据（线路在这儿） */
+    private var full: Vod? = null
+    private var lineIdx = 0
+    /** 按集名合并的观看状态：集名 -> 时间戳 */
+    private var watchedEps: Map<String, Long> = emptyMap()
+    private var lastEp = ""
+    /** 本次进页真的点过播放，返回时据此把历史集名校正为实际起播的集 */
+    private var playedInThisVisit = false
+    private lateinit var launcher: PlayLauncher
+    private lateinit var epAdapter: EpAdapter
+
+    /** 豆瓣那边补到分 / 海报后刷新标题区 */
+    private val doubanListener: () -> Unit = {
+        val v = full ?: vod
+        if (v != null) {
+            meta.text = metaOf(v)
+            if (v.pic.isBlank()) loadArt(v)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_detail)
+
+        val p = pending
+        pending = null
+        if (p == null) { finish(); return }
+        cfg = p.cfg
+        site = p.site
+        vod = p.vod
+
+        poster = findViewById(R.id.poster)
+        backdrop = findViewById(R.id.backdrop)
+        title = findViewById(R.id.title)
+        meta = findViewById(R.id.meta)
+        desc = findViewById(R.id.desc)
+        tagRow = findViewById(R.id.tagRow)
+        lineRow = findViewById(R.id.lineRow)
+        lineLabel = findViewById(R.id.lineLabel)
+        epTitle = findViewById(R.id.epTitle)
+        epGrid = findViewById(R.id.epGrid)
+        status = findViewById(R.id.status)
+        playBtn = findViewById(R.id.playBtn)
+
+        launcher = PlayLauncher(this) { s -> status.text = s }
+
+        val v = p.vod
+        title.text = v.name
+        desc.text = v.descr.ifBlank { "暂无简介" }
+        meta.text = metaOf(v)
+        renderTags(v.type)
+        loadArt(v)
+        DoubanStore.init(this)
+        DoubanStore.addListener(doubanListener)
+        DoubanStore.warm(listOf(v))
+
+        epAdapter = EpAdapter()
+        epGrid.layoutManager = GridLayoutManager(this, 10)
+        epGrid.adapter = epAdapter
+        epGrid.addItemDecoration(object : RecyclerView.ItemDecoration() {
+            override fun getItemOffsets(
+                outRect: Rect,
+                view: View,
+                parent: RecyclerView,
+                state: RecyclerView.State,
+            ) {
+                val g = (3 * resources.displayMetrics.density).toInt()
+                outRect.set(g, g, g, g)
+            }
+        })
+
+        findViewById<View>(R.id.backBtn).setOnClickListener { finish() }
+        val favBtn = findViewById<TextView>(R.id.favBtn)
+        favBtn.setOnClickListener {
+            val cur = full ?: vod ?: return@setOnClickListener
+            val s = site ?: return@setOnClickListener
+            val on = VodMarkStore.toggleFav(this, VodMark(s.key, s.name, cur))
+            renderFavBtn(on)
+            Toast.makeText(this, if (on) "已收藏" else "已取消收藏", Toast.LENGTH_SHORT).show()
+        }
+        val s0 = site
+        val v0 = vod
+        renderFavBtn(s0 != null && v0 != null &&
+            VodMarkStore.isFav(this, VodMark(s0.key, s0.name, v0)))
+        playBtn.setOnClickListener { playEpisode(defaultEpIdx()) }
+
+        // 列表里带的线路先铺上，detail 回来再刷新
+        if (v.hasPlay) {
+            applyDetail(v, "本片")
+            playBtn.requestFocus()
+        } else {
+            status.text = "正在获取线路…"
+            epTitle.text = "选集"
+        }
+        loadDetail()
+    }
+
+    /** 从播放页返回时重读观看状态，刚看的那一集要变成「上次看到」 */
+    override fun onResume() {
+        super.onResume()
+        refreshWatched()
+        if (playedInThisVisit) {
+            syncHistoryEp()
+            playedInThisVisit = false
+        }
+        renderEpisodes()
+        updatePlayBtn()
+    }
+
+    /** 站点简介常带 <br> / <font> 与 &nbsp; / &#0439; 这类实体，进页面前先洗干净 */
+    private fun cleanHtml(s: String): String {
+        val noTags = s.replace(Regex("<[^>]+>"), " ")
+        return androidx.core.text.HtmlCompat.fromHtml(
+            noTags, androidx.core.text.HtmlCompat.FROM_HTML_MODE_LEGACY,
+        ).toString().replace('\u00a0', ' ').replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun metaOf(v: Vod): String {
+        val parts = mutableListOf<String>()
+        if (v.year.isNotBlank()) parts += v.year
+        if (v.type.isNotBlank()) parts += v.type
+        if (v.remark.isNotBlank()) parts += v.remark
+        val score = DoubanStore.scoreOf(v)
+        if (score.isNotBlank()) parts += "豆瓣 $score"
+        return parts.joinToString("  ·  ")
+    }
+
+    /** 站点没给海报时用豆瓣的图 */
+    private fun loadArt(v: Vod) {
+        val raw = v.pic.ifBlank { DoubanStore.coverOf(v) }
+        val net = NetUrl.parse(raw)
+        if (net.url.isBlank()) return
+        val hb = Headers.Builder()
+        DoubanStore.headersFor(net.url).forEach { (k, value) -> hb.set(k, value) }
+        net.headers.forEach { (k, value) -> hb.set(k, value) }
+        val built = hb.build()
+        val h = if (built.size == 0) null else built
+        poster.load(net.url) {
+            crossfade(true)
+            if (h != null) headers(h)
+        }
+        backdrop.load(net.url) {
+            if (h != null) headers(h)
+        }
+    }
+
+    private fun renderTags(type: String) {
+        tagRow.removeAllViews()
+        val tags = type.split('/', '，', ',', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(4)
+        for (t in tags) {
+            val tv = TextView(this).apply {
+                text = t
+                textSize = 11.5f
+                setTextColor(ContextCompat.getColor(this@DetailActivity, R.color.text_body))
+                setPadding(dp(12), 0, dp(12), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dp(26),
+                ).apply { marginEnd = dp(8) }
+                gravity = android.view.Gravity.CENTER
+                background = ContextCompat.getDrawable(this@DetailActivity, R.drawable.chip_bg)
+            }
+            tagRow.addView(tv)
+        }
+    }
+
+    private fun loadDetail() {
+        val s = site ?: return
+        val v = vod ?: return
+        if (KazumiApi.isKazumi(s)) {
+            loadKazumiDetail(s, v)
+            return
+        }
+        if (CmsApi.isCms(s)) {
+            status.text = "正在获取线路…"
+            lifecycleScope.launch {
+                val d = try {
+                    withTimeoutOrNull(20_000) { CmsApi.detail(s, v.id) }
+                } catch (e: Throwable) {
+                    null
+                }
+                if (d != null && d.hasPlay) {
+                    val merged = d.copy(
+                        name = d.name.ifBlank { v.name },
+                        pic = d.pic.ifBlank { v.pic },
+                        descr = d.descr.ifBlank { v.descr },
+                        type = d.type.ifBlank { v.type },
+                        year = d.year.ifBlank { v.year },
+                        remark = d.remark.ifBlank { v.remark },
+                    )
+                    lineIdx = 0
+                    applyDetail(merged, s.name)
+                    playBtn.requestFocus()
+                } else {
+                    status.text = "这个站点没给播放地址，返回换一条线路或站点"
+                }
+            }
+            return
+        }
+        val clazz = s.spiderClass ?: return
+        lifecycleScope.launch {
+            val d = try {
+                withTimeoutOrNull(15_000) { SpiderEngine.detail(clazz, v.id, s.ext) }
+            } catch (e: Throwable) {
+                null
+            }
+            if (d != null && d.hasPlay) {
+                applyDetail(d, "本片")
+                playBtn.requestFocus()
+                return@launch
+            }
+            status.text = "当前站点没有播放源，正在其它站点搜索…"
+            val hits = try {
+                cfg?.let { withTimeoutOrNull(40_000) { SpiderEngine.searchAll(it, v.name, s.key) } }
+            } catch (e: Throwable) {
+                null
+            } ?: emptyList()
+            if (hits.isEmpty()) {
+                status.text = "没找到可用的播放源，返回换个站点试试"
+                epTitle.text = "选集"
+                return@launch
+            }
+            showSources(hits)
+        }
+    }
+
+    /**
+     * 规则站详情：API 规则一次请求就拿到分隔符串；纯 XPath 要走离屏 WebView 跑一遍详情页，
+     * 顺带从 og 标签补片名/海报/简介（不然详情页只有一列裸集数）。
+     */
+    private fun loadKazumiDetail(s: Site, v: Vod) {
+        status.text = "正在获取线路…"
+        lifecycleScope.launch {
+            val d = try {
+                withTimeoutOrNull(50_000) { KazumiApi.detail(this@DetailActivity, s, v.id) }
+            } catch (e: Throwable) {
+                null
+            }
+            if (d != null && d.hasPlay) {
+                val merged = d.copy(
+                    name = d.name.ifBlank { v.name },
+                    pic = d.pic.ifBlank { v.pic },
+                    descr = d.descr.ifBlank { v.descr },
+                    type = d.type.ifBlank { v.type },
+                    year = d.year.ifBlank { v.year },
+                    remark = d.remark.ifBlank { v.remark },
+                )
+                if (merged.pic.isNotBlank() && merged.pic != v.pic) loadArt(merged)
+                lineIdx = 0
+                applyDetail(merged, "规则站")
+                playBtn.requestFocus()
+            } else {
+                status.text = "这条规则没拿到线路，返回换个站点"
+                epTitle.text = "选集"
+            }
+        }
+    }
+
+    /**
+     * 流映┆4K 的线路名带方括号才是真线路；不带的是占位/聚合项，
+     * 点进去拿不到地址，列表里直接不显示。
+     */
+    private fun visibleLines(v: Vod): List<PlayLine> {
+        val s = site
+        val bracketOnly = s?.name?.contains("流映") == true ||
+            s?.key?.contains("kanju", true) == true ||
+            s?.api?.contains("KanJu", true) == true
+        if (!bracketOnly) return v.lines
+        // 只有在确实拿到带方括号的线路时才丢掉无标记的；
+        // 这片子一条带括号的都没有时全丢会让详情页直接没线路可点
+        val bracketed = v.lines.filter { it.flag.contains('[') && it.flag.contains(']') }
+        return bracketed.ifEmpty { v.lines }
+    }
+
+    private fun applyDetail(v: Vod, origin: String) {
+        val lines = visibleLines(v)
+        val shown = if (lines.size == v.lines.size) v else v.copy(lines = lines)
+        full = shown
+        val s = site
+        if (s != null) {
+            renderFavBtn(VodMarkStore.isFav(this, VodMark(s.key, s.name, v)))
+            // 静默补丁：升级前的历史缺分类名 / 老海报死链，点开一次就地修好
+            VodMarkStore.patchHistory(this, s.key, v.id, v.type, v.pic)
+        }
+        val clean = cleanHtml(v.descr)
+        if (clean.isNotBlank()) desc.text = clean
+        if (v.name.isNotBlank()) title.text = cleanHtml(v.name)
+        meta.text = metaOf(v).ifBlank { origin }
+        renderTags(cleanHtml(v.type))
+        lineIdx = pickDefaultLine(shown)
+        refreshWatched()
+        renderLines(shown)
+        renderEpisodes()
+        updatePlayBtn()
+        if (shown.lines.isEmpty()) {
+            epTitle.text = "选集"
+            status.text = "这个站没有可用线路"
+        } else {
+            status.text = ""
+        }
+    }
+
+    /**
+     * 默认线路：第一条首集是直链的；都不直链就用第 0 条，
+     * 少走一次网页嗅探。
+     */
+    private fun pickDefaultLine(v: Vod): Int {
+        val idx = v.lines.indexOfFirst { line ->
+            line.urls.firstOrNull()?.let { isDirectUrl(it) } == true
+        }
+        return if (idx >= 0) idx else 0
+    }
+
+    private fun isDirectUrl(u: String): Boolean {
+        val s = u.lowercase().substringBefore('?')
+        return listOf(".m3u8", ".mp4", ".flv", ".mkv", ".ts").any { s.endsWith(it) }
+    }
+
+    /** 默认集：HD 和 4K 同时存在时默认选 4K 那集（同一条线路下的两集，不是两条线路） */
+    private fun defaultEpIdx(): Int {
+        val v = full ?: return 0
+        val line = v.lines.getOrNull(lineIdx) ?: return 0
+        val names = line.names
+        val hasHd = names.indexOfFirst { n ->
+            val x = n.lowercase()
+            x.contains("hd") || x.contains("1080")
+        }
+        val has4k = names.indexOfFirst { n ->
+            val x = n.lowercase()
+            x.contains("4k") || x.contains("2160")
+        }
+        if (hasHd >= 0 && has4k >= 0) return has4k
+        // 上次看过的优先，没有就第一集
+        if (lastEp.isNotBlank()) {
+            val i = names.indexOf(lastEp)
+            if (i >= 0) return i
+        }
+        return 0
+    }
+
+    private fun renderLines(v: Vod) {
+        lineRow.removeAllViews()
+        if (v.lines.size <= 1) {
+            lineRow.visibility = View.GONE
+            lineLabel.visibility = View.GONE
+            return
+        }
+        lineRow.visibility = View.VISIBLE
+        lineLabel.visibility = View.VISIBLE
+        v.lines.forEachIndexed { i, line ->
+            val tv = TextView(this).apply {
+                text = line.flag.ifBlank { "线路${i + 1}" }
+                textSize = 12f
+                gravity = android.view.Gravity.CENTER
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                setPadding(dp(14), 0, dp(14), 0)
+                setTextColor(ContextCompat.getColorStateList(this@DetailActivity, R.color.chip_text))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    dp(30),
+                ).apply { marginEnd = dp(8) }
+                isFocusable = true
+                isClickable = true
+                background = ContextCompat.getDrawable(this@DetailActivity, R.drawable.chip_bg)
+                isSelected = i == lineIdx
+            }
+            tv.setOnClickListener {
+                lineIdx = i
+                renderLines(v)
+                renderEpisodes()
+            }
+            lineRow.addView(tv)
+        }
+    }
+
+    /** 按集名跨线路合并，忽略线路名；老记录从 history 的 remarks 兜底 */
+    private fun refreshWatched() {
+        val s = site ?: return
+        val v = full ?: vod ?: return
+        watchedEps = PlayProgress.watchedEps(this, s.key, v.id)
+        if (watchedEps.isEmpty()) {
+            VodMarkStore.history(this).firstOrNull { it.siteKey == s.key && it.vod.id == v.id }
+                ?.let { mark ->
+                    val ep = mark.remarks.substringBefore(" · ").trim()
+                    if (ep.isNotBlank()) watchedEps = mapOf(ep to mark.at)
+                }
+        }
+        lastEp = watchedEps.maxByOrNull { it.value }?.key.orEmpty()
+    }
+
+    /** 只在真的点过播放、从播放页返回时执行：把历史集名校正为实际起播的那集 */
+    private fun syncHistoryEp() {
+        val s = site ?: return
+        val v = full ?: return
+        val entry = PlayProgress.latest(this, s.key, v.id) ?: return
+        val ep = PlayProgress.epOf(entry.first)
+        if (ep.isBlank()) return
+        val line = v.lines.getOrNull(lineIdx)
+        val flag = line?.flag.orEmpty()
+        VodMarkStore.addHistory(this, VodMark(
+            s.key, s.name, v, remarks = "$ep · $flag",
+        ))
+    }
+
+    private fun updatePlayBtn() {
+        playBtn.text = if (lastEp.isNotBlank()) "▶  继续观看 · $lastEp" else "▶  播放"
+    }
+
+    private fun renderEpisodes() {
+        val v = full ?: return
+        val line = v.lines.getOrNull(lineIdx) ?: return
+        epAdapter.rows.clear()
+        line.urls.forEachIndexed { i, url ->
+            val name = line.names.getOrNull(i) ?: "第${i + 1}集"
+            epAdapter.rows += EpRow(name, watched = watchedEps.containsKey(name), isLast = name == lastEp) {
+                playEpisode(i)
+            }
+        }
+        epTitle.text = if (lastEp.isNotBlank()) {
+            "选集　共 ${line.urls.size} 集 · 上次看到 $lastEp"
+        } else {
+            "选集　共 ${line.urls.size} 集"
+        }
+        epAdapter.notifyDataSetChanged()
+    }
+
+    private fun playEpisode(i: Int) {
+        val v = full ?: vod ?: return
+        val s = site ?: return
+        val line = v.lines.getOrNull(lineIdx) ?: return
+        val url = line.urls.getOrNull(i) ?: return
+        val epName = line.names.getOrNull(i) ?: "第${i + 1}集"
+        val progId = PlayProgress.makeId(s.key, v.id, line.flag, epName)
+        // 真正起播后才记历史（解析失败的不算看过）
+        launcher.play(
+            owner = s,
+            flag = line.flag,
+            directUrl = url,
+            label = "${v.name} · $epName",
+            progId = progId,
+            eps = line.urls,
+            epNames = line.names,
+            epIdx = i,
+            progBase = PlayProgress.base(s.key, v.id, line.flag),
+            nameBase = v.name,
+        ) { ok ->
+            if (ok) {
+                playedInThisVisit = true
+                PlayProgress.mark(this, progId)
+                VodMarkStore.addHistory(this, VodMark(
+                    s.key, s.name, v, remarks = "$epName · ${line.flag}",
+                ))
+                status.text = "正在播放…$epName"
+            }
+        }
+    }
+
+    private fun renderFavBtn(on: Boolean) {
+        findViewById<TextView>(R.id.favBtn).apply {
+            text = if (on) "已收藏 ★" else "收藏 ☆"
+            isSelected = on
+        }
+    }
+
+    /** 当前站点没有源：把全站搜到的来源铺进选集区 */
+    private fun showSources(hits: List<SpiderEngine.SourceHit>) {
+        epTitle.text = "选择来源"
+        status.text = "找到 ${hits.size} 个可用来源"
+        epAdapter.rows.clear()
+        for (hit in hits) {
+            val remark = hit.vod.remark.take(14)
+            val label = if (remark.isBlank()) hit.site.name else "${hit.site.name} · $remark"
+            epAdapter.rows += EpRow(label) { loadFrom(hit) }
+        }
+        epAdapter.notifyDataSetChanged()
+    }
+
+    private fun loadFrom(hit: SpiderEngine.SourceHit) {
+        status.text = "正在加载${hit.site.name}…"
+        lifecycleScope.launch {
+            val d = try {
+                hit.site.spiderClass?.let { withTimeoutOrNull(15_000) { SpiderEngine.detail(it, hit.vod.id, hit.site.ext) } }
+            } catch (e: Throwable) {
+                null
+            }
+            if (d != null && d.hasPlay) {
+                site = hit.site
+                vod = hit.vod
+                lineIdx = 0
+                if (d.pic.isNotBlank() && d.pic != vod?.pic) loadArt(d)
+                applyDetail(d, hit.site.name)
+            } else {
+                status.text = "${hit.site.name} 也拿不到播放源，换一个"
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        DoubanStore.removeListener(doubanListener)
+        super.onDestroy()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private data class EpRow(
+        val label: String,
+        val watched: Boolean = false,
+        val isLast: Boolean = false,
+        val onClick: () -> Unit,
+    )
+
+    private inner class EpAdapter : RecyclerView.Adapter<EpAdapter.VH>() {
+
+        val rows = mutableListOf<EpRow>()
+
+        inner class VH(v: View) : RecyclerView.ViewHolder(v) {
+            val name: TextView = v as TextView
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+            val v = LayoutInflater.from(parent.context).inflate(R.layout.item_ep, parent, false)
+            return VH(v)
+        }
+
+        override fun onBindViewHolder(holder: VH, position: Int) {
+            val row = rows[position]
+            holder.name.text = row.label
+            holder.name.setTextColor(
+                ContextCompat.getColor(
+                    this@DetailActivity,
+                    when {
+                        row.isLast -> R.color.accent_text
+                        row.watched -> R.color.text_faint
+                        else -> R.color.text_body
+                    },
+                ),
+            )
+            holder.name.isSelected = row.isLast
+            holder.name.setOnClickListener { row.onClick() }
+        }
+
+        override fun getItemCount() = rows.size
+    }
+}

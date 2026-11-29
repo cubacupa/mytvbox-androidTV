@@ -1,0 +1,519 @@
+package com.cubacupa.mytvbox
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.lang.reflect.Method
+import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
+
+/**
+ * Spider ABI 宿主内核。
+ *
+ * spider.jar 自带所有 csp_Xxx 实现、Init、bean、FishNative（加壳 so 解密），
+ * 但 catvod-api（crawler.Spider/SpiderDebug）是 compileOnly 不打包——由宿主 App
+ * 提供同名同签名的精简类（见 com.github.catvod.crawler 包）。经 dexdump 全量核对，
+ * jar 内子类只用到基类的无参构造 + init(Context,String)，无字段访问。
+ *
+ * 宿主流程：下载 jar + md5 → DexClassLoader → Init.init(context) →
+ * 反射实例化 csp_Xxx → 调 home/category/detail/search/player。
+ */
+object SpiderEngine {
+
+    private const val TAG = "SpiderEngine"
+    private const val JAR_NAME = "spider.jar"
+
+    /** 调试用：把 spider 原始返回落到 cacheDir/dbg，便于 adb run-as 拉取比对 */
+    @Volatile
+    var debugDir: File? = null
+
+    private fun dump(name: String, json: String) {
+        val d = debugDir ?: return
+        try {
+            d.mkdirs()
+            File(d, "$name.json").writeText(json)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(60, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    @Volatile
+    private var loader: dalvik.system.DexClassLoader? = null
+    @Volatile
+    private var initDone = false
+    private val spiderCache = HashMap<String, Any>()
+
+    private fun jarFile(ctx: Context) = File(ctx.cacheDir, JAR_NAME)
+
+    /** spider 字段形如 "https://...jar;md5;实际md5"，取三段 */
+    private fun parseSpider(spec: String): Triple<String, String?, String?>? {
+        val parts = spec.split(";").map { it.trim() }
+        if (parts.isEmpty() || !parts[0].startsWith("http")) return null
+        val url = parts[0]
+        var mode: String? = null
+        var expectMd5: String? = null
+        for (i in 1 until parts.size) {
+            when (parts[i].lowercase()) {
+                "md5" -> { mode = "md5"; if (i + 1 < parts.size) expectMd5 = parts[i + 1].lowercase() }
+            }
+        }
+        return Triple(url, mode, expectMd5)
+    }
+
+    private fun md5(file: File): String {
+        val md = MessageDigest.getInstance("MD5")
+        file.inputStream().use { input ->
+            val buf = ByteArray(8192)
+            var n: Int
+            while (input.read(buf).also { n = it } > 0) md.update(buf, 0, n)
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /** 加载 jar。返回是否成功。可在主线程调用，内部已切 IO。 */
+    suspend fun load(ctx: Context, spiderSpec: String?): Result<Unit> = withContext(Dispatchers.IO) {
+        if (spiderSpec.isNullOrBlank()) return@withContext Result.failure(Exception("配置里没有 spider 地址"))
+        val (url, _, expectMd5) = parseSpider(spiderSpec)
+            ?: return@withContext Result.failure(Exception("spider 地址格式不对"))
+        try {
+            val jar = jarFile(ctx)
+            var valid = jar.exists() && jar.length() > 0
+            if (valid && expectMd5 != null) valid = md5(jar) == expectMd5
+            if (!valid) {
+                Log.w(TAG, "jar 不存在或 md5 不符，下载：$url")
+                val req = Request.Builder().url(url).build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext Result.failure(Exception("下载失败 HTTP ${resp.code}"))
+                    val body = resp.body ?: return@withContext Result.failure(Exception("下载返回空"))
+                    val tmp = File(ctx.cacheDir, "$JAR_NAME.tmp")
+                    body.byteStream().use { input -> tmp.outputStream().use { out -> input.copyTo(out) } }
+                    if (expectMd5 != null && md5(tmp) != expectMd5) {
+                        tmp.delete()
+                        return@withContext Result.failure(Exception("jar md5 校验失败，源站可能已更新"))
+                    }
+                    if (tmp.exists()) tmp.renameTo(jar)
+                }
+            }
+
+            val optimizedDir = File(ctx.cacheDir, "dex_opt").apply { mkdirs() }
+            val cl = dalvik.system.DexClassLoader(
+                jar.absolutePath,
+                optimizedDir.absolutePath,
+                null,
+                ctx.classLoader,
+            )
+            loader = cl
+
+            // Init.init(context) — jar 内自包含
+            try {
+                val initClass = cl.loadClass("com.github.catvod.spider.Init")
+                val m = initClass.getMethod("init", Context::class.java)
+                m.invoke(null, ctx.applicationContext)
+                initDone = true
+                Log.i(TAG, "Init.init() 成功")
+            } catch (e: Throwable) {
+                Log.w(TAG, "Init.init 失败（部分站点可忽略）: ${e.rootMessage()}")
+            }
+            spiderCache.clear()
+            Result.success(Unit)
+        } catch (e: Throwable) {
+            Log.e(TAG, "load 失败", e)
+            Result.failure(e)
+        }
+    }
+
+    fun isLoaded() = loader != null
+
+    @Synchronized
+    private fun spider(clazzName: String, extend: String?): Any {
+        val cl = loader ?: error("jar 未加载")
+        val key = "$clazzName|$extend"
+        spiderCache[key]?.let { return it }
+        val cls = cl.loadClass("com.github.catvod.spider.$clazzName")
+        val inst = cls.getDeclaredConstructor().newInstance()
+        // init(Context, String)
+        try {
+            cls.getMethod("init", Context::class.java, String::class.java)
+                .invoke(inst, appContext, extend ?: "")
+        } catch (e: NoSuchMethodException) {
+            cls.getMethod("init", Context::class.java).invoke(inst, appContext)
+        }
+        spiderCache[key] = inst
+        return inst
+    }
+
+    private var appContext: Context? = null
+    fun bind(ctx: Context) { appContext = ctx.applicationContext }
+
+    /** 反射调用 spider 上返回 String 的 ABI 方法 */
+    private fun call(inst: Any, name: String, vararg args: Any?): String {
+        val paramTypes = args.map { it?.javaClass ?: Any::class.java }.toTypedArray()
+        val m: Method = findMethod(inst.javaClass, name, args) ?: error("方法不存在: $name")
+        return (m.invoke(inst, *args) as? String) ?: ""
+    }
+
+    /** 按实参值匹配方法（忽略接口/实现差异，如 List vs ArrayList） */
+    private fun findMethod(cls: Class<*>, name: String, args: Array<out Any?>): Method? {
+        for (m in cls.methods) {
+            if (m.name != name) continue
+            val ps = m.parameterTypes
+            if (ps.size != args.size) continue
+            var ok = true
+            for (i in ps.indices) {
+                val a = args[i]
+                if (a == null) continue
+                if (ps[i].isAssignableFrom(a.javaClass)) continue
+                // 基本类型 boolean
+                if (ps[i] == java.lang.Boolean.TYPE && a is Boolean) continue
+                ok = false; break
+            }
+            if (ok) return m
+        }
+        return null
+    }
+
+    suspend fun home(clazz: String, extend: String?): HomeResult = withContext(Dispatchers.IO) {
+        val inst = spider(clazz, extend)
+        val json = call(inst, "homeContent", true)
+        dump("home_${clazz}", json)
+        parseHome(json)
+    }
+
+    /**
+     * 分类列表。tvbox 的 categoryContent 一页固定 20 条左右，
+     * 靠 page/pagecount 翻页；filters 是二级分类（年份/地区/语言…），按字段值透传。
+     */
+    suspend fun categoryPage(
+        clazz: String,
+        tid: String,
+        pg: String,
+        extend: String?,
+        filters: Map<String, String> = emptyMap(),
+    ): CategoryPage = withContext(Dispatchers.IO) {
+        withTimeout(25_000) {
+            val inst = spider(clazz, extend)
+            val ext = HashMap<String, String>()
+            filters.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) ext[k] = v }
+            val json = call(inst, "categoryContent", tid, pg, true, ext)
+            dump("cat_${clazz}_${tid}_$pg", json)
+            parseCategoryPage(json)
+        }
+    }
+
+    suspend fun category(clazz: String, tid: String, pg: String, extend: String?): List<Vod> =
+        categoryPage(clazz, tid, pg, extend).videos
+
+    /** 详情含豆瓣评分等慢请求，加超时；超时抛 TimeoutCancellationException，调用方降级用列表数据 */
+    suspend fun detail(clazz: String, id: String, extend: String?, timeoutMs: Long = 12000): Vod? =
+        withContext(Dispatchers.IO) {
+            withTimeout(timeoutMs) {
+                val inst = spider(clazz, extend)
+                val json = call(inst, "detailContent", listOf(id))
+                dump("detail_${clazz}_$id", json)
+                parseVodList(json).firstOrNull()
+            }
+        }
+
+    suspend fun search(clazz: String, key: String, extend: String?, pg: String = "1"): List<Vod> =
+        withContext(Dispatchers.IO) {
+            withTimeout(15000) {
+                val inst = spider(clazz, extend)
+                val json = try {
+                    call(inst, "searchContent", key, false, pg)
+                } catch (e: Exception) {
+                    // 老 jar 只有两参签名，回退
+                    call(inst, "searchContent", key, false)
+                }
+                parseVodList(json)
+            }
+        }
+
+    /** 返回 {flag, url, parse} —— parse 非空时需要走解析站，调用方处理 */
+    suspend fun play(clazz: String, flag: String, id: String, extend: String?): PlayResult =
+        withContext(Dispatchers.IO) {
+            withTimeout(15000) {
+                val inst = spider(clazz, extend)
+                val json = call(inst, "playerContent", flag, id, emptyList<String>())
+                dump("play_${clazz}_${flag}", json)
+                parsePlay(json)
+            }
+        }
+
+    // ---------- 全站搜源 ----------
+
+    data class SourceHit(val site: Site, val vod: Vod)
+
+    /** 优先尝试的站点：实测能直接出流的排前面 */
+    private val PREFERRED = listOf("KanJu", "bandeng", "Rebo")
+
+    /**
+     * 当前站点给不出播放地址时（片单/豆瓣墙这类站），拿片名去其它站点搜同名资源。
+     * 并发 4 路，单站 9 秒超时，返回按优先级排好的命中列表。
+     */
+    suspend fun searchAll(
+        cfg: TvConfig,
+        name: String,
+        excludeKey: String?,
+        limit: Int = 12,
+    ): List<SourceHit> = withContext(Dispatchers.IO) {
+        val q = name.trim()
+        if (q.length < 2) return@withContext emptyList()
+        val candidates = cfg.sites
+            .filter { it.isSpider && it.spiderClass != null && it.searchable && it.key != excludeKey }
+            .filterNot {
+                it.api.contains("FishConfig") || it.api.contains("Local") ||
+                    it.api.contains("PianDan") || it.api.contains("FishPs")
+            }
+            .sortedBy { PREFERRED.indexOf(it.key).let { i -> if (i < 0) 99 else i } }
+            .take(limit)
+        val sem = Semaphore(4)
+        val hits = java.util.Collections.synchronizedList(mutableListOf<SourceHit>())
+        coroutineScope {
+            candidates.map { site ->
+                async {
+                    sem.withPermit {
+                        try {
+                            val list = withTimeout(12_000) { search(site.spiderClass!!, q, site.ext) }
+                            val best = list.firstOrNull { sameTitle(it.name, q) }
+                            if (best != null) hits += SourceHit(site, best)
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        candidates.mapNotNull { s -> hits.firstOrNull { it.site.key == s.key } }
+    }
+
+    private fun sameTitle(a: String, b: String): Boolean {
+        fun norm(x: String) = x.replace(Regex("[\\s·:：\\-—_（）()\\[\\]【】]"), "").lowercase()
+        val x = norm(a); val y = norm(b)
+        if (x.isEmpty() || y.isEmpty()) return false
+        return x.contains(y) || y.contains(x)
+    }
+
+    // ---------- JSON 解析 ----------
+
+    data class HomeResult(
+        val categories: List<Category>,
+        val videos: List<Vod>,
+        /** tid -> 该分类的二级筛选项 */
+        val filters: Map<String, List<FilterGroup>> = emptyMap(),
+    )
+
+    data class CategoryPage(
+        val videos: List<Vod> = emptyList(),
+        val page: Int = 1,
+        val pageCount: Int = 1,
+        val total: Int = 0,
+        /** 站点自己的失败文案，如「KanJu分类加载失败」 */
+        val msg: String = "",
+    )
+
+    private fun parseHome(json: String): HomeResult {
+        if (json.isBlank()) return HomeResult(emptyList(), emptyList())
+        return try {
+            val o = JSONObject(json)
+            val cats = mutableListOf<Category>()
+            o.optJSONArray("class")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val c = arr.optJSONObject(i) ?: continue
+                    cats += Category(
+                        c.optString("type_id"),
+                        c.optString("type_name").ifBlank { c.optString("name") },
+                    )
+                }
+            }
+            HomeResult(cats, parseVodArray(o.optJSONArray("list")), parseFilters(o.optJSONObject("filters")))
+        } catch (e: Throwable) {
+            Log.w(TAG, "parseHome 失败: ${e.rootMessage()}")
+            HomeResult(emptyList(), emptyList())
+        }
+    }
+
+    /** filters: {"movie":[{"key":"year","name":"年份","value":[{"n":"全部","v":""}...]}]} */
+    private fun parseFilters(fo: JSONObject?): Map<String, List<FilterGroup>> {
+        if (fo == null) return emptyMap()
+        val out = mutableMapOf<String, List<FilterGroup>>()
+        for (tid in fo.keys()) {
+            val arr = fo.optJSONArray(tid) ?: continue
+            val groups = mutableListOf<FilterGroup>()
+            for (i in 0 until arr.length()) {
+                val g = arr.optJSONObject(i) ?: continue
+                val opts = mutableListOf<FilterOption>()
+                g.optJSONArray("value")?.let { va ->
+                    for (j in 0 until va.length()) {
+                        val op = va.optJSONObject(j) ?: continue
+                        opts += FilterOption(op.optString("n"), op.optString("v"))
+                    }
+                }
+                if (opts.isEmpty()) continue
+                groups += FilterGroup(
+                    g.optString("key"),
+                    g.optString("name").ifBlank { g.optString("key") },
+                    opts,
+                )
+            }
+            if (groups.isNotEmpty()) out[tid] = groups
+        }
+        return out
+    }
+
+    private fun parseCategoryPage(json: String): CategoryPage {
+        if (json.isBlank()) return CategoryPage()
+        return try {
+            val o = JSONObject(json)
+            CategoryPage(
+                videos = parseVodArray(o.optJSONArray("list")),
+                page = o.optInt("page", 1).coerceAtLeast(1),
+                pageCount = o.optInt("pagecount", 1).coerceAtLeast(1),
+                total = o.optInt("total", 0),
+                msg = o.optString("msg"),
+            )
+        } catch (e: Throwable) {
+            Log.w(TAG, "parseCategoryPage 失败: ${e.rootMessage()}")
+            CategoryPage()
+        }
+    }
+
+    private fun parseVodList(json: String): List<Vod> {
+        if (json.isBlank()) return emptyList()
+        return try {
+            parseVodArray(JSONObject(json).optJSONArray("list"))
+        } catch (e: Throwable) {
+            Log.w(TAG, "parseVodList 失败: ${e.rootMessage()}")
+            emptyList()
+        }
+    }
+
+    /** macCMS 的 list 数组也用同一套解析（Default 内置站走这条路） */
+    fun parseVodArray(arr: JSONArray?): List<Vod> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<Vod>()
+        for (i in 0 until arr.length()) {
+            val v = arr.optJSONObject(i) ?: continue
+            val flag = v.optString("vod_play_from")
+            val urlsRaw = v.optString("vod_play_url")
+            val lines = parseLines(flag, urlsRaw)
+            out += Vod(
+                id = v.optString("vod_id"),
+                tid = v.optString("tid"),
+                name = v.optString("vod_name"),
+                pic = v.optString("vod_pic"),
+                remark = v.optString("vod_remarks"),
+                type = v.optString("vod_type"),
+                year = v.optString("vod_year"),
+                director = v.optString("vod_director"),
+                actor = v.optString("vod_actor"),
+                descr = v.optString("vod_content"),
+                doubanId = cleanDoubanId(v.optString("vod_douban_id")),
+                doubanScore = cleanScore(
+                    v.optString("vod_douban_score").ifBlank { v.optString("vod_score") },
+                ),
+                lines = lines,
+            )
+        }
+        return out
+    }
+
+    /** 豆瓣 id 只认纯数字，0 / 空 / 脏数据一律当没有 */
+    private fun cleanDoubanId(raw: String): String {
+        val s = raw.trim()
+        if (s.isEmpty() || s == "0") return ""
+        return if (s.all { it.isDigit() }) s else ""
+    }
+
+    /** 站点评分：只收 0~10 之间的数，统一保留一位小数 */
+    private fun cleanScore(raw: String): String {
+        val d = raw.trim().toDoubleOrNull() ?: return ""
+        if (d <= 0 || d > 10) return ""
+        return String.format(java.util.Locale.US, "%.1f", d)
+    }
+
+    /** vod_play_from=腾讯$$$优酷 ; vod_play_url=第1集$url#第2集$url2$$$... —— 逐线路解析 */
+    fun parseLines(flag: String, raw: String): List<PlayLine> {
+        if (raw.isBlank()) return emptyList()
+        val flags = flag.split("\u0024\u0024\u0024").map { it.trim() }
+        val groups = raw.split("\u0024\u0024\u0024")
+        val out = mutableListOf<PlayLine>()
+        for (gi in groups.indices) {
+            val g = groups[gi]
+            if (g.isBlank()) continue
+            val urls = mutableListOf<String>()
+            val names = mutableListOf<String>()
+            for (seg in g.split("#")) {
+                val idx = seg.lastIndexOf('\u0024')
+                val u = (if (idx >= 0) seg.substring(idx + 1) else seg).trim()
+                if (u.isEmpty() || u.startsWith("msearch:")) continue
+                val n = if (idx > 0) seg.substring(0, idx).trim() else ""
+                urls += u
+                names += n.ifEmpty { "第${urls.size}集" }
+            }
+            if (urls.isEmpty()) continue
+            val name = flags.getOrNull(gi)?.takeIf { it.isNotBlank() } ?: "线路${out.size + 1}"
+            out += PlayLine(name, urls, names)
+        }
+        return out
+    }
+
+    data class PlayResult(
+        val url: String = "",
+        val parse: String = "",
+        val flag: String = "",
+        val headers: Map<String, String> = emptyMap(),
+    )
+
+    private fun parsePlay(json: String): PlayResult {
+        if (json.isBlank()) return PlayResult()
+        return try {
+            val o = JSONObject(json)
+            PlayResult(
+                url = o.optString("url"),
+                parse = o.optString("parse"),
+                flag = o.optString("flag"),
+                headers = parseHeader(o.optString("header")),
+            )
+        } catch (e: Throwable) {
+            Log.w(TAG, "parsePlay 失败: ${e.rootMessage()}")
+            PlayResult()
+        }
+    }
+
+    /** playerContent 的 header 是 JSON 字符串：{"User-Agent":"okhttp/4.12.0"} */
+    private fun parseHeader(raw: String): Map<String, String> {
+        if (raw.isBlank()) return emptyMap()
+        return try {
+            val o = if (raw.trim().startsWith("{")) JSONObject(raw) else null
+            if (o == null) emptyMap()
+            else o.keys().asSequence().associateWith { k -> o.optString(k) }.filterValues { it.isNotBlank() }
+        } catch (e: Throwable) {
+            emptyMap()
+        }
+    }
+
+    private fun Throwable.rootMessage(): String {
+        val sb = StringBuilder(message ?: toString())
+        var t = cause
+        while (t != null) { sb.append(" <- ").append(t.message ?: t.toString()); t = t.cause }
+        return sb.toString()
+    }
+}

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 原版 150° 冷蓝渐变：#0C1226 → #08090B(62%) → #08090B -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="315"
+                android:startColor="#0C1226"
+                android:centerColor="#08090B"
+                android:centerX="0.45"
+                android:centerY="0.55"
+                android:endColor="#08090B" />
+        </shape>
+    </item>
+</layer-list>

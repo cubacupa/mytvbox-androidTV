@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 橙色滑层：z 序最低，沉在图标下。74×44 由代码 LayoutParams 定。 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:top="4dp">
+        <shape android:shape="rectangle">
+            <solid android:color="#4DFF8A3D" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+    <item>
+        <shape android:shape="rectangle">
+            <solid android:color="#FF8A3D" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+</layer-list>

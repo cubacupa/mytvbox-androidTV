@@ -1,0 +1,12 @@
+电台液晶屏点阵字体
+
+1) ark-pixel-12.ttf
+   Ark Pixel Font（方舟像素字体）12px 比例宽度，简体中文版
+   https://github.com/TakWolf/ark-pixel-font
+   SIL Open Font License 1.1
+   本仓库内的文件已裁剪到 GB2312 全部汉字 + Big5 常用字 + 拉丁与常用标点。
+
+2) silkscreen.ttf
+   Silkscreen
+   https://github.com/google/fonts/tree/main/ofl/silkscreen
+   SIL Open Font License 1.1

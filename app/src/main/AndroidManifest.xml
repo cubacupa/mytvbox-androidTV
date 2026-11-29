@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="28" />
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+    <application
+        android:name=".TvApp"
+        android:allowBackup="true"
+        android:usesCleartextTraffic="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.TvBox">
+
+        <!-- 唯一导出入口：电视→MainActivity，手机→MobileHomeActivity -->
+        <activity
+            android:name=".EntryActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Entry">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- ==================== 电视 ==================== -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="false"
+            android:launchMode="singleTask" />
+
+        <activity android:name=".DetailActivity" android:exported="false" />
+        <activity android:name=".SettingsActivity" android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".PlayerActivity" android:launchMode="singleTop" android:exported="false" />
+        <activity android:name=".LiveActivity" android:exported="false" />
+        <activity android:name=".LivePlayerActivity" android:exported="false" />
+        <activity android:name=".RadioActivity" android:exported="false" />
+        <activity android:name=".VodMarkActivity" android:exported="false" />
+        <activity android:name=".SearchActivity" android:exported="false" />
+        <activity android:name=".AboutActivity" android:exported="false" />
+        <activity android:name=".SniffActivity" android:exported="false"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- ==================== 手机竖屏 ==================== -->
+        <activity android:name=".mobile.MobileHomeActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile" android:screenOrientation="portrait" />
+        <activity android:name=".mobile.MobileDetailActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile" android:screenOrientation="portrait" />
+        <activity android:name=".mobile.MobileSearchActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile" android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".mobile.MobileSettingsActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile" android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".mobile.MobileMarkActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile" android:screenOrientation="portrait" />
+        <activity android:name=".mobile.MobileAboutActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile" android:screenOrientation="portrait" />
+        <activity android:name=".mobile.MobilePlayerActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile.Player" android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+        <activity android:name=".mobile.MobileLivePlayerActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile.Player" android:launchMode="singleTop"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+    </application>
+</manifest>

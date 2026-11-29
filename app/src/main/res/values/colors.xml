@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="icon_bg">#08090B</color>
+    <color name="icon_bg_plate">#12141A</color>
+
+    <!-- 全局底色 / 面板 -->
+    <color name="bg_root">#08090B</color>
+    <color name="bg_sidebar">#0B0C10</color>
+    <color name="bg_panel">#14151C</color>
+    <color name="bg_card">#101116</color>
+
+    <!-- 品牌橙 -->
+    <color name="accent">#FF8A3D</color>
+    <color name="accent_text">#FFB37A</color>
+    <color name="accent_soft">#22FF8A3D</color>
+    <color name="accent_line">#73FF8A3D</color>
+    <color name="on_accent">#150A04</color>
+
+    <!-- 文字 -->
+    <color name="text_primary">#F2F2F6</color>
+    <color name="text_body">#C9C9D4</color>
+    <color name="text_dim">#8E8E9A</color>
+    <color name="text_faint">#5F5F6B</color>
+
+    <!-- 描边 / 分隔 -->
+    <color name="line_soft">#1AFFFFFF</color>
+    <color name="line_faint">#12FFFFFF</color>
+
+    <!-- 电台液晶屏（绿玻璃） -->
+    <color name="lcd_ink_deep">#28341C</color>
+    <color name="lcd_ink">#354226</color>
+    <color name="lcd_ink_mid">#50603A</color>
+    <color name="lcd_ink_dim">#4A5936</color>
+    <color name="lcd_epg_label">#5C6C43</color>
+    <color name="lcd_paper">#D5E0B6</color>
+
+    <!-- 设置页手机推送按钮 -->
+    <color name="push_text">#8ED0FF</color>
+    <color name="green_ok">#7FD88A</color>
+    <color name="bad_text">#FF9A9A</color>
+
+    <!-- 播放页提示条底色 -->
+    <color name="player_hint_bg_color">#D9141620</color>
+    <!-- 手机竖屏浅色主题（默认）：白卡 + 品牌橙，和电视端同一套橙 -->
+    <color name="m_bg">#F5F6F8</color>
+    <color name="m_surface">#FFFFFFFF</color>
+    <color name="m_surface_2">#F0F1F4</color>
+    <!-- 列表行底色：比白卡稍灰，白色台标才看得见 -->
+    <color name="m_row">#E6E9EE</color>
+    <color name="m_text">#1A1B1F</color>
+    <color name="m_text_2">#5E626B</color>
+    <color name="m_text_3">#9398A2</color>
+    <color name="m_line">#E6E8ED</color>
+    <color name="m_accent">#E87626</color>
+    <color name="m_accent_soft">#FFF0E3</color>
+    <!-- 主色实心块上的文字 -->
+    <color name="m_on_accent">#FFFFFFFF</color>
+    <!-- 水波纹：主色 20% 透明 -->
+    <color name="m_ripple">#33E87626</color>
+    <color name="m_danger">#D64545</color>
+</resources>

@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- 手机竖屏主题：DayNight —— 浅色走 values/colors.xml，深色走 values-night/colors.xml，
+         跟随系统时由系统 night mode 决定。系统栏图标深浅随主题走 bool 资源。 -->
+    <style name="Theme.Mobile" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/m_bg</item>
+        <item name="android:colorAccent">@color/m_accent</item>
+        <item name="android:statusBarColor">@color/m_bg</item>
+        <item name="android:navigationBarColor">@color/m_bg</item>
+        <item name="android:windowLightStatusBar" tools:targetApi="m">@bool/system_bar_dark_icons</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">@bool/system_bar_dark_icons</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+    </style>
+
+    <style name="Theme.Mobile.Player" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:statusBarColor">@android:color/black</item>
+        <item name="android:navigationBarColor">@android:color/black</item>
+        <item name="android:windowFullscreen">true</item>
+    </style>
+
+    <!-- 入口中转，一闪而过 -->
+    <style name="Theme.Entry" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/m_bg</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowLightStatusBar" tools:targetApi="m">@bool/system_bar_dark_icons</item>
+    </style>
+</resources>

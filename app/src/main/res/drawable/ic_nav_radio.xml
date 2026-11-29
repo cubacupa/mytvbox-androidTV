@@ -1,0 +1,26 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- 收音机：天线 + 机身 + 喇叭 + 调谐钮 -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M6.5,8.5 L18,4"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.8" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M3.5,8.5 h17 a1,1 0 0 1 1,1 v9 a1,1 0 0 1 -1,1 h-17 a1,1 0 0 1 -1,-1 v-9 a1,1 0 0 1 1,-1 z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.8" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M8,18 a3.2,3.2 0 1,1 0,-6.4 a3.2,3.2 0 1,1 0,6.4 z"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.6" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M16.2,11.2 a1.2,1.2 0 1,0 0,2.4 a1.2,1.2 0 1,0 0,-2.4 zM15.2,16 h4 v1.4 h-4 z" />
+</vector>

@@ -1,0 +1,16 @@
+*.iml
+.gradle
+.kotlin
+/local.properties
+/.idea
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+*.hprof
+
+# 本机备份与开发笔记
+/backup
+*_PARITY.md
+.DS_Store

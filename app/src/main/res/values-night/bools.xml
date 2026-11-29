@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色主题下系统栏改用浅色图标 -->
+    <bool name="system_bar_dark_icons">false</bool>
+</resources>

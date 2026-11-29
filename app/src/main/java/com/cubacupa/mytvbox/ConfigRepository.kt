@@ -1,0 +1,287 @@
+package com.cubacupa.mytvbox
+
+import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
+
+/**
+ * 配置来源：SharedPreferences 里用户自己填的 URL（网络拉取）。
+ * 不再内置任何站点列表——没有地址就是没配置，界面上提示去设置页填写。
+ * URL 里的 spider 字段决定了 jar 地址。
+ */
+object ConfigRepository {
+
+    private const val PREF = "tvbox_cfg"
+    private const val KEY_URL = "config_url"
+    private const val KEY_NAME = "config_name"
+    private const val KEY_JSON = "config_json"
+    private const val KEY_SPIDER = "config_spider"
+    private const val KEY_LIST = "config_list"
+    private const val KEY_LIVE_URL = "live_url"
+    private const val KEY_LIVE_NAME = "live_name"
+    private const val KEY_LIVE_FROM = "live_from"
+    private const val KEY_LIVE_FROM_NAME = "live_from_name"
+    private const val KEY_LIVE_FROM_SITES = "live_from_sites"
+    private const val KEY_SITE_KEY = "site_key"
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .build()
+
+    private fun prefs(ctx: Context): SharedPreferences =
+        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+
+    fun getConfigUrl(ctx: Context): String = prefs(ctx).getString(KEY_URL, "").orEmpty()
+
+    /** 用户给这个接口起的名字，没起就回退域名 */
+    fun getConfigName(ctx: Context): String {
+        val n = prefs(ctx).getString(KEY_NAME, "").orEmpty().trim()
+        return n.ifBlank { labelOf(getConfigUrl(ctx)) }
+    }
+
+    fun hasConfig(ctx: Context): Boolean = getConfigUrl(ctx).isNotBlank()
+
+    /**
+     * 首次启动没有地址时用内置 Default 顶上：不发网络请求、断网也能出内容。
+     * 它常驻地址簿，用户把其它地址删光也还在。
+     */
+    fun ensureDefault(ctx: Context) {
+        if (getConfigUrl(ctx).isBlank()) {
+            saveConfigUrl(ctx, BuiltinDefault.URL, BuiltinDefault.NAME)
+        }
+    }
+
+    // ---------- 独立直播源 ----------
+    /** 不填就跟随点播源那份配置里的 lives；填了则用这一份 m3u/txt */
+    fun getLiveUrl(ctx: Context): String {
+        val saved = prefs(ctx).getString(KEY_LIVE_URL, "").orEmpty().trim()
+        if (saved.isNotBlank()) return saved
+        // 绑定了某个接口时，用该接口 lives 的第一条
+        liveFromSites(ctx).firstOrNull { it.url.isNotBlank() }?.let { return it.url }
+        // 没单独挂源时跟随当前配置的 lives（Default 里就是内置直播）
+        return cachedConfig(ctx)?.lives?.firstOrNull { it.url.isNotBlank() }?.url.orEmpty()
+    }
+
+    fun getLiveName(ctx: Context): String {
+        val saved = prefs(ctx).getString(KEY_LIVE_NAME, "").orEmpty().trim()
+        if (saved.isNotBlank()) return saved
+        liveFromSites(ctx).firstOrNull()?.let { return it.name.ifBlank { labelOf(it.url) } }
+        val url = prefs(ctx).getString(KEY_LIVE_URL, "").orEmpty().trim()
+        if (url.isBlank()) {
+            cachedConfig(ctx)?.lives?.firstOrNull { it.url.isNotBlank() }?.let { return it.name }
+        }
+        return labelOf(getLiveUrl(ctx))
+    }
+
+    fun saveLiveUrl(ctx: Context, url: String, name: String = "") {
+        val u = url.trim()
+        val n = name.trim().ifBlank { labelOf(u) }
+        prefs(ctx).edit().putString(KEY_LIVE_URL, u).putString(KEY_LIVE_NAME, n).apply()
+    }
+
+    /** 回退成「跟随点播源」：手填地址和接口绑定一起清掉 */
+    fun clearLiveUrl(ctx: Context) {
+        prefs(ctx).edit()
+            .remove(KEY_LIVE_URL).remove(KEY_LIVE_NAME)
+            .remove(KEY_LIVE_FROM).remove(KEY_LIVE_FROM_NAME).remove(KEY_LIVE_FROM_SITES)
+            .apply()
+    }
+
+    // ---------- 直播源绑定接口 ----------
+    /** 把直播源绑到某个接口：接口 lives 里有几条就是几个站点，直播页下拉直接列出来 */
+    fun saveLiveFrom(ctx: Context, interfaceUrl: String, interfaceName: String, lives: List<LiveCfg>) {
+        val arr = org.json.JSONArray()
+        lives.forEach { arr.put(org.json.JSONObject().put("name", it.name).put("url", it.url)) }
+        prefs(ctx).edit()
+            .putString(KEY_LIVE_FROM, interfaceUrl.trim())
+            .putString(KEY_LIVE_FROM_NAME, interfaceName.trim())
+            .putString(KEY_LIVE_FROM_SITES, arr.toString())
+            .remove(KEY_LIVE_URL).remove(KEY_LIVE_NAME)
+            .apply()
+    }
+
+    fun getLiveFrom(ctx: Context): String = prefs(ctx).getString(KEY_LIVE_FROM, "").orEmpty()
+
+    fun getLiveFromName(ctx: Context): String {
+        val n = prefs(ctx).getString(KEY_LIVE_FROM_NAME, "").orEmpty().trim()
+        return n.ifBlank { labelOf(getLiveFrom(ctx)) }
+    }
+
+    fun liveFromSites(ctx: Context): List<LiveCfg> {
+        val raw = prefs(ctx).getString(KEY_LIVE_FROM_SITES, "").orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val u = o.optString("url")
+                if (u.isBlank()) null else LiveCfg(o.optString("name"), u)
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    fun clearLiveFrom(ctx: Context) {
+        prefs(ctx).edit()
+            .remove(KEY_LIVE_FROM).remove(KEY_LIVE_FROM_NAME).remove(KEY_LIVE_FROM_SITES)
+            .apply()
+    }
+
+    /** 单独取某个接口的 lives，不动当前点播配置；Default 直接现场拼，不联网 */
+    suspend fun livesOf(ctx: Context, url: String): Result<List<LiveCfg>> = withContext(Dispatchers.IO) {
+        if (BuiltinDefault.isBuiltinUrl(url)) {
+            return@withContext Result.success(TvConfig.parse(BuiltinDefault.build(ctx)).lives)
+        }
+        if (url == getConfigUrl(ctx)) {
+            val cached = cachedConfig(ctx)?.lives.orEmpty()
+            if (cached.isNotEmpty()) return@withContext Result.success(cached)
+        }
+        runCatching {
+            val req = Request.Builder().url(url).build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("接口 HTTP ${resp.code}")
+                val body = resp.body?.string() ?: error("接口返回空")
+                TvConfig.parse(body).lives
+            }
+        }
+    }
+
+    // ---------- 当前资源站 ----------
+    fun getSiteKey(ctx: Context): String = prefs(ctx).getString(KEY_SITE_KEY, "").orEmpty()
+
+    fun saveSiteKey(ctx: Context, key: String) {
+        prefs(ctx).edit().putString(KEY_SITE_KEY, key).apply()
+    }
+
+    fun saveConfigUrl(ctx: Context, url: String, name: String = "") {
+        val u = url.trim()
+        val n = name.trim().ifBlank { labelOf(u) }
+        prefs(ctx).edit().putString(KEY_URL, u).putString(KEY_NAME, n).apply()
+        if (u.isNotBlank()) remember(ctx, u, n)
+    }
+
+    // ---------- 已保存的接口 ----------
+
+    data class Saved(val url: String, val name: String, val ts: Long)
+
+    /** 地址给人看的一行名字：优先域名，去掉协议和路径 */
+    fun labelOf(url: String): String {
+        if (url.isBlank()) return "未配置"
+        val host = url.substringAfter("://", url).substringBefore('/')
+        return host.ifBlank { url }
+    }
+
+    fun saved(ctx: Context): List<Saved> {
+        val raw = prefs(ctx).getString(KEY_LIST, "").orEmpty()
+        val list = if (raw.isBlank()) emptyList() else try {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val u = o.optString("url")
+                if (u.isBlank()) null else Saved(u, o.optString("name").ifBlank { labelOf(u) }, o.optLong("ts"))
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        // Default 是伪地址，不在磁盘地址簿里；每次读都常驻补一条
+        return if (list.any { it.url == BuiltinDefault.URL }) list else {
+            listOf(Saved(BuiltinDefault.URL, BuiltinDefault.NAME, 0L)) + list
+        }
+    }
+
+    /** 记一条（同地址只保留最新一次），最多 12 条 */
+    private fun remember(ctx: Context, url: String, name: String) {
+        val list = saved(ctx).filterNot { it.url == url }.toMutableList()
+        list.add(0, Saved(url, name, System.currentTimeMillis()))
+        val arr = org.json.JSONArray()
+        list.take(12).forEach {
+            arr.put(org.json.JSONObject().put("url", it.url).put("name", it.name).put("ts", it.ts))
+        }
+        prefs(ctx).edit().putString(KEY_LIST, arr.toString()).apply()
+    }
+
+    fun forget(ctx: Context, url: String) {
+        if (BuiltinDefault.isBuiltinUrl(url)) return
+        val list = saved(ctx).filterNot { it.url == url }
+        val arr = org.json.JSONArray()
+        list.forEach {
+            arr.put(org.json.JSONObject().put("url", it.url).put("name", it.name).put("ts", it.ts))
+        }
+        prefs(ctx).edit().putString(KEY_LIST, arr.toString()).apply()
+        // 删掉的正好是直播源绑定的接口，绑定跟着失效
+        if (getLiveFrom(ctx) == url) clearLiveFrom(ctx)
+    }
+
+    /** 最近一次成功载入的 spider 地址，Default 里收了 type3 站要靠它下 jar */
+    fun getSpiderSpec(ctx: Context): String = prefs(ctx).getString(KEY_SPIDER, "").orEmpty()
+
+    private fun rememberSpider(ctx: Context, spec: String) {
+        if (spec.isBlank()) return
+        prefs(ctx).edit().putString(KEY_SPIDER, spec).apply()
+    }
+
+    /** 上一次成功载入的配置（不联网）：直播页这类只要 lives 的页面直接读它。
+     *  当前是 Default 时永远以代码现场拼装为准，旧磁盘缓存不能把刚删掉的站带回来。 */
+    fun cachedConfig(ctx: Context): TvConfig? {
+        val json = if (BuiltinDefault.isBuiltinUrl(getConfigUrl(ctx))) {
+            BuiltinDefault.build(ctx)
+        } else {
+            prefs(ctx).getString(KEY_JSON, "").orEmpty()
+        }
+        if (json.isBlank()) return null
+        return try {
+            TvConfig.parse(json)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 读取配置：必须先有地址；网络失败回退上次成功的缓存 */
+    suspend fun load(ctx: Context): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        val url = getConfigUrl(ctx)
+        if (url.isBlank()) {
+            return@withContext Result.failure(Exception("还没有填接口地址"))
+        }
+        val builtin = BuiltinDefault.isBuiltinUrl(url)
+        try {
+            val json = if (builtin) {
+                BuiltinDefault.build(ctx)
+            } else {
+                val req = Request.Builder().url(url).build()
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        return@withContext Result.failure(Exception("接口 HTTP ${resp.code}"))
+                    }
+                    resp.body?.string() ?: return@withContext Result.failure(Exception("接口返回空"))
+                }
+            }
+            // 校验是合法 JSON 且含 sites。Default 允许一个站都没有：
+            // 预置点播源为空，用户自己收站，空清单交给页面显示引导。
+            val cfg = TvConfig.parse(json)
+            if (cfg.sites.isEmpty() && !builtin) {
+                return@withContext Result.failure(Exception("配置里没有站点"))
+            }
+            // 记下这份配置的 spider 地址：Default 里收了 type3 站要靠它下 jar。
+            // 只认真实网络配置，别让 Default 自己拼出来的 spider 反向污染。
+            if (!builtin) cfg.spider?.let { rememberSpider(ctx, it) }
+            // Default 每次现场拼装后都回写缓存，避免下次启动先闪一遍旧站
+            prefs(ctx).edit().putString(KEY_JSON, json).apply()
+            Result.success(url to json)
+        } catch (e: Throwable) {
+            val cached = if (builtin) {
+                BuiltinDefault.build(ctx)
+            } else {
+                prefs(ctx).getString(KEY_JSON, "").orEmpty()
+            }
+            if (cached.isNotBlank()) Result.success("缓存配置" to cached) else Result.failure(e)
+        }
+    }
+}

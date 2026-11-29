@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 手机竖屏深色森林：只覆盖 m_*，电视端的固定深色配色不受影响。
+         同名资源一旦在这里出现就整份替换，所以 m_* 必须全部列全。 -->
+    <color name="m_bg">#0B1712</color>
+    <color name="m_surface">#13261B</color>
+    <color name="m_surface_2">#1B3527</color>
+    <color name="m_row">#172C20</color>
+    <color name="m_text">#E9F1EA</color>
+    <color name="m_text_2">#A9BDB0</color>
+    <color name="m_text_3">#7E9488</color>
+    <color name="m_line">#24402F</color>
+    <color name="m_accent">#4CC38A</color>
+    <color name="m_accent_soft">#163623</color>
+    <!-- 亮绿实心块配白字看不清，用深墨绿 -->
+    <color name="m_on_accent">#071A11</color>
+    <color name="m_ripple">#4D4CC38A</color>
+    <color name="m_danger">#E07A6E</color>
+</resources>
