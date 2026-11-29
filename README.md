@@ -5,7 +5,7 @@ Android 电视 / 手机双端影视播放器。同一个 APK，装到电视上�
 ## 功能
 
 ### 点播
-- 支持 macCMS 接口站、spider 站点（Type 3 / `csp_` / `js:` 接口）、Kazumi 规则站
+- 支持 macCMS 接口站、spider 站点（TVBox 的 jar / js 接口）、Kazumi 规则站
 - 分类浏览、筛选、排序
 - 多站聚合搜索，结果按站点分组
 - 豆瓣评分与海报补全
