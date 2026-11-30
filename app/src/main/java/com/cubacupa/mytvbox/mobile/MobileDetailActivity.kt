@@ -289,15 +289,24 @@ class MobileDetailActivity : AppCompatActivity() {
                 val cfgLocal = cfg
                 if (cfgLocal != null) {
                     status.text = "当前站点没有播放源，正在其它站点搜索…"
+                    epTitle.text = "选择来源"
+                    epBox.removeAllViews()
                     val hits = try {
-                        withTimeoutOrNull(40_000) { SpiderEngine.searchAll(cfgLocal, v.name, s.key) }
+                        withTimeoutOrNull(60_000) {
+                            SpiderEngine.searchAll(cfgLocal, v.name, s.key) { hit ->
+                                runOnUiThread {
+                                    if (isFinishing || isDestroyed) return@runOnUiThread
+                                    appendSource(hit)
+                                }
+                            }
+                        }
                     } catch (e: Throwable) {
                         Trace.i("detail", "搜源失败 ${e.message}")
                         null
                     } ?: emptyList()
                     Trace.i("detail", "搜源命中 ${hits.size} ${hits.map { it.site.key }}")
                     if (hits.isNotEmpty()) {
-                        showSources(hits)
+                        status.text = "找到 ${hits.size} 个可用来源"
                         return@launch
                     }
                     status.text = "没找到可用的播放源，返回换个站点试试"
@@ -320,21 +329,25 @@ class MobileDetailActivity : AppCompatActivity() {
         epTitle.text = "选择来源"
         status.text = "找到 ${hits.size} 个可用来源"
         epBox.removeAllViews()
-        hits.forEach { hit ->
-            val remark = hit.vod.remark.take(14)
-            val label = if (remark.isBlank()) hit.site.name else "${hit.site.name} · $remark"
-            epBox.addView(MUi.text(this, label, 13f, R.color.m_text).apply {
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.dp(this@MobileDetailActivity, 44)).apply {
-                    bottomMargin = MUi.dp(this@MobileDetailActivity, 4)
-                }
-                background = MUi.round(this@MobileDetailActivity,
-                    MUi.color(this@MobileDetailActivity, R.color.m_surface), 8,
-                    MUi.color(this@MobileDetailActivity, R.color.m_line))
-                isClickable = true
-                setOnClickListener { loadFrom(hit) }
-            })
-        }
+        hits.forEach { appendSource(it) }
+    }
+
+    /** 边搜边加一条来源 */
+    private fun appendSource(hit: SpiderEngine.SourceHit) {
+        val remark = hit.vod.remark.take(14)
+        val label = if (remark.isBlank()) hit.site.name else "${hit.site.name} · $remark"
+        epBox.addView(MUi.text(this, label, 13f, R.color.m_text).apply {
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.dp(this@MobileDetailActivity, 44)).apply {
+                bottomMargin = MUi.dp(this@MobileDetailActivity, 4)
+            }
+            background = MUi.round(this@MobileDetailActivity,
+                MUi.color(this@MobileDetailActivity, R.color.m_surface), 8,
+                MUi.color(this@MobileDetailActivity, R.color.m_line))
+            isClickable = true
+            setOnClickListener { loadFrom(hit) }
+        })
+        status.text = "找到 ${epBox.childCount} 个可用来源"
     }
 
     private fun loadFrom(hit: SpiderEngine.SourceHit) {

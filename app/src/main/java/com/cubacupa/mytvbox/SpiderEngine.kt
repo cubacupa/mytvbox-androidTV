@@ -67,10 +67,23 @@ object SpiderEngine {
     private fun jarFile(ctx: Context) = File(ctx.cacheDir, JAR_NAME)
 
     /** spider 字段形如 "https://...jar;md5;实际md5"，取三段 */
-    private fun parseSpider(spec: String): Triple<String, String?, String?>? {
+    /**
+     * 解析 spider 三段式。第一段可能是绝对 URL，也可能是相对配置地址（如 `./jar/fan.txt`），
+     * 这时按配置 URL 的目录补全。TVBox 配置里两种写法都有。
+     */
+    private fun parseSpider(spec: String, baseUrl: String? = null): Triple<String, String?, String?>? {
         val parts = spec.split(";").map { it.trim() }
-        if (parts.isEmpty() || !parts[0].startsWith("http")) return null
-        val url = parts[0]
+        if (parts.isEmpty() || parts[0].isEmpty()) return null
+        var url = parts[0]
+        if (!url.startsWith("http")) {
+            if (baseUrl.isNullOrBlank()) return null
+            url = try {
+                java.net.URI(baseUrl).resolve(url).toString()
+            } catch (e: Throwable) {
+                return null
+            }
+            if (!url.startsWith("http")) return null
+        }
         var mode: String? = null
         var expectMd5: String? = null
         for (i in 1 until parts.size) {
@@ -92,9 +105,11 @@ object SpiderEngine {
     }
 
     /** 加载 jar。返回是否成功。可在主线程调用，内部已切 IO。 */
-    suspend fun load(ctx: Context, spiderSpec: String?): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun load(ctx: Context, spiderSpec: String?, baseUrl: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
         if (spiderSpec.isNullOrBlank()) return@withContext Result.failure(Exception("配置里没有 spider 地址"))
-        val (url, _, expectMd5) = parseSpider(spiderSpec)
+        // 相对 spider 地址（如 ./jar/fan.txt）按当前配置 URL 补全；调用方没传就从 prefs 读
+        val base = baseUrl ?: ConfigRepository.getConfigUrl(ctx)
+        val (url, _, expectMd5) = parseSpider(spiderSpec, base)
             ?: return@withContext Result.failure(Exception("spider 地址格式不对"))
         try {
             val jar = jarFile(ctx)
@@ -235,19 +250,32 @@ object SpiderEngine {
             }
         }
 
-    suspend fun search(clazz: String, key: String, extend: String?, pg: String = "1"): List<Vod> =
-        withContext(Dispatchers.IO) {
-            withTimeout(15000) {
-                val inst = spider(clazz, extend)
-                val json = try {
-                    call(inst, "searchContent", key, false, pg)
-                } catch (e: Exception) {
-                    // 老 jar 只有两参签名，回退
-                    call(inst, "searchContent", key, false)
-                }
-                parseVodList(json)
+    suspend fun search(
+        clazz: String, key: String, extend: String?,
+        pg: String = "1", timeoutMs: Long = 25_000,
+    ): List<Vod> = withContext(Dispatchers.IO) {
+        withTimeout(timeoutMs) {
+            val inst = spider(clazz, extend)
+            // 先按标准三参签名调；抛异常（老 jar 只有两参）或返回空列表时，
+            // 再试两参——部分 Guard 站真身只认两参，三参会被当成不同入口返回空。
+            var json = try {
+                call(inst, "searchContent", key, false, pg)
+            } catch (e: Exception) {
+                ""
             }
+            var list = parseVodList(json)
+            if (list.isEmpty()) {
+                json = try {
+                    call(inst, "searchContent", key, false)
+                } catch (e: Exception) {
+                    ""
+                }
+                list = parseVodList(json)
+            }
+            dump("search_${clazz}_${key}", json)
+            list
         }
+    }
 
     /** 返回 {flag, url, parse} —— parse 非空时需要走解析站，调用方处理 */
     suspend fun play(clazz: String, flag: String, id: String, extend: String?): PlayResult =
@@ -269,16 +297,29 @@ object SpiderEngine {
 
     /**
      * 当前站点给不出播放地址时（片单/豆瓣墙这类站），拿片名去其它站点搜同名资源。
-     * 并发 4 路，单站 9 秒超时，返回按优先级排好的命中列表。
+     * 并发 6 路、单站 25 秒超时——Guard 站解密后经代理请求偏慢，并发抢网时
+     * 原来的 12 秒会把立播/比特这类站cancel掉，明明有结果却搜不到。
+     *
+     * 搜一次很慢（全站跑完约 30 秒），结果按「片名 + 站点配置」缓存；同一部片
+     * 返回再进详情直接用缓存，不再重搜。onHit 每命中一个就回调，详情页据此边搜边显示。
      */
+    private val searchCache = java.util.concurrent.ConcurrentHashMap<String, List<SourceHit>>()
+
     suspend fun searchAll(
         cfg: TvConfig,
         name: String,
         excludeKey: String?,
         limit: Int = 12,
+        onHit: ((SourceHit) -> Unit)? = null,
     ): List<SourceHit> = withContext(Dispatchers.IO) {
         val q = name.trim()
         if (q.length < 2) return@withContext emptyList()
+        val cacheKey = "$q\u0000$excludeKey\u0000${cfg.sites.hashCode()}"
+        searchCache[cacheKey]?.let { cached ->
+            Trace.i("searchAll", "缓存命中 $q ${cached.size} 个来源")
+            cached.forEach { onHit?.invoke(it) }
+            return@withContext cached
+        }
         val candidates = cfg.sites
             .filter { it.isSpider && it.spiderClass != null && it.searchable && it.key != excludeKey }
             .filterNot {
@@ -287,23 +328,32 @@ object SpiderEngine {
             }
             .sortedBy { PREFERRED.indexOf(it.key).let { i -> if (i < 0) 99 else i } }
             .take(limit)
-        val sem = Semaphore(4)
+        val sem = Semaphore(6)
         val hits = java.util.Collections.synchronizedList(mutableListOf<SourceHit>())
         coroutineScope {
             candidates.map { site ->
                 async {
                     sem.withPermit {
                         try {
-                            val list = withTimeout(12_000) { search(site.spiderClass!!, q, site.ext) }
+                            // search() 自带 25 秒超时，这里不再嵌套短超时把它提前 cancel
+                            val list = search(site.spiderClass!!, q, site.ext)
                             val best = list.firstOrNull { sameTitle(it.name, q) }
-                            if (best != null) hits += SourceHit(site, best)
+                            Log.i(TAG, "searchAll ${site.key}: ${list.size} 条，同名=${best?.name ?: "-"}")
+                            Trace.i("searchAll", "${site.key}: ${list.size} 条，同名=${best?.name ?: "-"}")
+                            if (best != null) {
+                                val hit = SourceHit(site, best)
+                                hits += hit
+                                onHit?.invoke(hit)
+                            }
                         } catch (_: Throwable) {
                         }
                     }
                 }
             }.awaitAll()
         }
-        candidates.mapNotNull { s -> hits.firstOrNull { it.site.key == s.key } }
+        val result = candidates.mapNotNull { s -> hits.firstOrNull { it.site.key == s.key } }
+        if (result.isNotEmpty()) searchCache[cacheKey] = result
+        result
     }
 
     private fun sameTitle(a: String, b: String): Boolean {

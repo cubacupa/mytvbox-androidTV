@@ -96,6 +96,8 @@ class PlayLauncher(
                 // 又要求插件自己配置网盘 Cookie 才肯解。这里直接拆出里面的分享 id，
                 // 转成标准分享链走 App 自己的网盘解析（用已登录的 WebView cookie）。
                 val unwrapped = unwrapNetDisk(page)
+                    ?: unwrapShareJson(page)
+                    ?: unwrapShareJson(directUrl)
                 if (unwrapped != null) {
                     Trace.i("play", "解开网盘封装: ${page.take(40)}… -> $unwrapped")
                     page = unwrapped
@@ -105,6 +107,13 @@ class PlayLauncher(
                     Toast.makeText(activity, "这条线路暂时无法解析，换一条线路或来源", Toast.LENGTH_LONG).show()
                     Trace.i("play", "插件拒绝: $pluginMsg")
                     return@launch
+                }
+                // 插件把真实地址封在本机 Go 代理里（127.0.0.1:-1/proxy?url=...），代理在手机上没起，
+                // 解出 url 参数直接用真实地址
+                val unproxied = unwrapLocalProxy(page)
+                if (unproxied != null) {
+                    Trace.i("play", "解开本机代理: ${page.take(60)}… -> $unproxied")
+                    page = unproxied
                 }
                 val net = NetUrl.parse(page)
                 var headers = net.headers + extra
@@ -280,6 +289,50 @@ class PlayLauncher(
                 }
                 else -> null
             }
+        }
+
+        /**
+         * 玩偶哥哥这类站把线路地址直接写成网盘 App 的分享码 JSON：
+         *   夸克 {"sId":"76e5e2f9aa52","sToken":"...",...}
+         *   百度 {"surl":"1QvEIybu2bUvELrKY3Ax2mg","uk":"...",...}
+         * 插件拿到后会跳 App、弹二维码（实际起播的是 track.lc.quark.cn 埋点），
+         * 这里拆出分享 id 拼成标准分享链，走 App 自己的网盘解析（已登录的 cookie）。
+         */
+        private fun unwrapShareJson(raw: String): String? {
+            val t = raw.trim()
+            if (!t.startsWith("{") || !t.endsWith("}")) return null
+            val o = try { org.json.JSONObject(t) } catch (e: Throwable) { return null }
+            val sid = o.optString("sId")
+            if (sid.length in 8..24 && sid.matches(Regex("[0-9a-zA-Z]+"))) {
+                return "https://pan.quark.cn/s/$sid"
+            }
+            val surl = o.optString("surl")
+            if (surl.length in 8..40) {
+                val s = if (surl.startsWith("1")) surl else "1$surl"
+                return "https://pan.baidu.com/s/$s"
+            }
+            return null
+        }
+
+        /**
+         * 插件（TVBox/饭太硬系）把真实地址封成本机 Go 代理：
+         *   http://127.0.0.1:-1/proxy?do=m3u8&url=https%3A%2F%2F真实地址...&seg=1
+         * 代理在手机上没起（端口甚至是 -1），但真实地址就在 url 参数里，解出来直接用。
+         * 不是这种本机代理地址返回 null。
+         */
+        private fun unwrapLocalProxy(raw: String): String? {
+            if (!raw.contains("127.0.0.1") && !raw.contains("localhost")) return null
+            val q = raw.substringAfter('?', "")
+            if (q.isBlank()) return null
+            val real = q.split('&').firstOrNull { it.startsWith("url=", true) }?.substringAfter('=')
+                ?: return null
+            val decoded = try {
+                java.net.URLDecoder.decode(real, "UTF-8")
+            } catch (e: Throwable) {
+                real
+            }
+            if (!decoded.startsWith("http")) return null
+            return decoded
         }
 
         private val STREAM_KINDS = setOf("HLS", "MP4", "TS")

@@ -306,8 +306,20 @@ class DetailActivity : AppCompatActivity() {
                 return@launch
             }
             status.text = "当前站点没有播放源，正在其它站点搜索…"
+            epTitle.text = "选择来源"
+            epAdapter.rows.clear()
+            epAdapter.notifyDataSetChanged()
             val hits = try {
-                cfg?.let { withTimeoutOrNull(40_000) { SpiderEngine.searchAll(it, v.name, s.key) } }
+                cfg?.let { cf ->
+                    withTimeoutOrNull(60_000) {
+                        SpiderEngine.searchAll(cf, v.name, s.key) { hit ->
+                            runOnUiThread {
+                                if (isFinishing || isDestroyed) return@runOnUiThread
+                                appendSource(hit)
+                            }
+                        }
+                    }
+                }
             } catch (e: Throwable) {
                 null
             } ?: emptyList()
@@ -316,7 +328,7 @@ class DetailActivity : AppCompatActivity() {
                 epTitle.text = "选集"
                 return@launch
             }
-            showSources(hits)
+            status.text = "找到 ${epAdapter.rows.size} 个可用来源"
         }
     }
 
@@ -611,12 +623,17 @@ class DetailActivity : AppCompatActivity() {
         epTitle.text = "选择来源"
         status.text = "找到 ${hits.size} 个可用来源"
         epAdapter.rows.clear()
-        for (hit in hits) {
-            val remark = hit.vod.remark.take(14)
-            val label = if (remark.isBlank()) hit.site.name else "${hit.site.name} · $remark"
-            epAdapter.rows += EpRow(label) { loadFrom(hit) }
-        }
+        hits.forEach { appendSource(it) }
         epAdapter.notifyDataSetChanged()
+    }
+
+    /** 边搜边加一条来源 */
+    private fun appendSource(hit: SpiderEngine.SourceHit) {
+        val remark = hit.vod.remark.take(14)
+        val label = if (remark.isBlank()) hit.site.name else "${hit.site.name} · $remark"
+        epAdapter.rows += EpRow(label) { loadFrom(hit) }
+        epAdapter.notifyDataSetChanged()
+        status.text = "找到 ${epAdapter.rows.size} 个可用来源"
     }
 
     private fun loadFrom(hit: SpiderEngine.SourceHit) {
