@@ -31,6 +31,34 @@ if [ -z "${NOTES}" ]; then
     NOTES=$(git log -1 --pretty=%s 2>/dev/null || echo "mytvbox ${TAG}")
 fi
 
+# 0.5 PAT 到期检查：fine-grained token 有有效期，过期后发版会在最后一步 401
+TOKF="${HOME}/.mytvbox-release/token"
+if [ -f "${TOKF}" ]; then
+    EXP=$(curl -sI -m 15 -H "Authorization: Bearer $(cat "${TOKF}")" \
+        -H "Accept: application/vnd.github+json" https://api.github.com/user \
+        | tr -d '\r' | awk -F': ' 'tolower($1)=="github-authentication-token-expiration"{print $2}')
+    if [ -n "${EXP}" ]; then
+        LEFT=$(python3 -c "
+import datetime, sys
+try:
+    d = datetime.datetime.strptime(sys.argv[1].strip(), '%Y-%m-%d %H:%M:%S %Z').replace(tzinfo=datetime.timezone.utc)
+    print((d - datetime.datetime.now(datetime.timezone.utc)).days)
+except Exception:
+    print('?')
+" "${EXP}")
+        if [ "${LEFT}" = "?" ]; then
+            echo "提示：读不到 token 到期时间，继续"
+        elif [ "${LEFT}" -le 0 ]; then
+            echo "PAT 已过期（${EXP}），去 https://github.com/settings/tokens 换一个再发"
+            exit 1
+        elif [ "${LEFT}" -le 14 ]; then
+            echo "⚠ PAT 只剩 ${LEFT} 天（${EXP}），到期前记得换"
+        else
+            echo "[0/5] PAT 剩余 ${LEFT} 天"
+        fi
+    fi
+fi
+
 # 1. 升版本号
 NEW_CODE=$(python3 - "${G}" "${VER}" <<'PY'
 import re, sys
