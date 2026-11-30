@@ -249,9 +249,10 @@ class MobilePlayerActivity : AppCompatActivity() {
                     val effective = totalX - Math.signum(totalX) * threshold
                     seekBy((-effective / 12).toLong() * 1000)
                 } else if (e1.x < half) {
-                    brightness(-dy / 400f)
+                    // GestureDetector 的 dy = 上次 y - 当前 y，上滑为正 → 调亮
+                    brightness(dy / 400f)
                 } else {
-                    volume(-dy / 200f)
+                    volume(dy / 200f)
                 }
                 return true
             }
