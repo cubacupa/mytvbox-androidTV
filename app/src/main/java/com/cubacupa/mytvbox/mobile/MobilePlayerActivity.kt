@@ -53,6 +53,7 @@ class MobilePlayerActivity : AppCompatActivity() {
     private lateinit var topBar: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var hintView: TextView
+    private lateinit var gestureHint: TextView
     private lateinit var spinner: ProgressBar
     private var controllerVisible = false
     /** 用户主动唤出过控制条才用长超时；刚进播放页没人要操作，尽快收起 */
@@ -172,9 +173,11 @@ class MobilePlayerActivity : AppCompatActivity() {
             controllerVisible = v == View.VISIBLE
             if (controllerVisible) {
                 topBar.visibility = View.VISIBLE
+                gestureHint.visibility = View.VISIBLE
                 scheduleHide()
             } else {
                 topBar.visibility = View.GONE
+                gestureHint.visibility = View.GONE
                 handler.removeCallbacks(hideBars)
             }
         })
@@ -208,6 +211,21 @@ class MobilePlayerActivity : AppCompatActivity() {
         topBar.addView(prevBtn)
         topBar.addView(nextBtn)
         root.addView(topBar, FrameLayout.LayoutParams(MUi.MATCH, MUi.WRAP, Gravity.TOP))
+
+        gestureHint = TextView(this).apply {
+            text = "左半屏上下滑 亮度 · 右半屏上下滑 音量 · 左右滑 快进快退 · 双击 播放/暂停"
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            gravity = Gravity.CENTER
+            alpha = 0.8f
+            setPadding(MUi.dp(this@MobilePlayerActivity, 12), MUi.dp(this@MobilePlayerActivity, 5),
+                MUi.dp(this@MobilePlayerActivity, 12), MUi.dp(this@MobilePlayerActivity, 5))
+            setBackgroundColor(Color.parseColor("#99000000"))
+            visibility = View.GONE
+        }
+        root.addView(gestureHint, FrameLayout.LayoutParams(MUi.MATCH, MUi.WRAP, Gravity.TOP).apply {
+            topMargin = MUi.dp(this@MobilePlayerActivity, 58)
+        })
 
         hintView = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 15f
