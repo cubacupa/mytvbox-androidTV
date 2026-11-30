@@ -17,3 +17,8 @@
 
 # 发布产物
 /dist
+
+# 签名配置与密钥：绝不提交
+/keystore.properties
+*.jks
+*.keystore

@@ -1,7 +1,16 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// 发布签名：本机存在 keystore.properties 时用正式密钥，否则退回 debug 签名
+val releaseKeyFile = rootProject.file("keystore.properties")
+val releaseKeyProps = Properties().apply {
+    if (releaseKeyFile.exists()) releaseKeyFile.inputStream().use { load(it) }
+}
+val hasReleaseKey = releaseKeyFile.exists() && !releaseKeyProps.getProperty("storeFile").isNullOrBlank()
 
 android {
     namespace = "com.cubacupa.mytvbox"
@@ -15,11 +24,26 @@ android {
         versionName = "1.1.0"
     }
 
+    signingConfigs {
+        if (hasReleaseKey) {
+            create("release") {
+                storeFile = file(releaseKeyProps.getProperty("storeFile"))
+                storePassword = releaseKeyProps.getProperty("storePassword")
+                keyAlias = releaseKeyProps.getProperty("keyAlias")
+                keyPassword = releaseKeyProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
-            // 沿用本机 debug 签名：已装过调试版的设备可以直接覆盖升级
-            signingConfig = signingConfigs.getByName("debug")
+            // 有正式密钥就用它；没配的本机仍走 debug，方便自装自测
+            signingConfig = if (hasReleaseKey) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
