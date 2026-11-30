@@ -164,6 +164,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
                             android:gravity="end"
+                            android:baselineAligned="false"
                             android:orientation="horizontal">
 
                             <TextView
@@ -375,6 +376,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
                             android:gravity="end"
+                            android:baselineAligned="false"
                             android:orientation="horizontal">
 
                             <TextView
@@ -494,6 +496,7 @@
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
                             android:gravity="end"
+                            android:baselineAligned="false"
                             android:orientation="horizontal">
 
                             <TextView
@@ -644,6 +647,30 @@
                             android:textSize="12sp" />
 
                     </LinearLayout>
+
+                    <View
+                        android:layout_width="match_parent"
+                        android:layout_height="1dp"
+                        android:layout_marginTop="14dp"
+                        android:background="@color/line_faint" />
+
+                    <!-- 豆瓣和网盘登录 -->
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="14dp"
+                        android:layout_marginBottom="8dp"
+                        android:text="豆瓣和网盘登录"
+                        android:textColor="@color/text_body"
+                        android:textSize="13.5sp"
+                        android:textStyle="bold" />
+
+                    <LinearLayout
+                        android:id="@+id/netLoginList"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:orientation="vertical" />
                 </LinearLayout>
             </LinearLayout>
         </ScrollView>

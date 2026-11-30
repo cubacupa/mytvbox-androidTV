@@ -37,6 +37,7 @@
         <activity android:name=".DetailActivity" android:exported="false" />
         <activity android:name=".SettingsActivity" android:exported="false"
             android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".TvNetLoginActivity" android:exported="false" />
         <activity android:name=".PlayerActivity" android:launchMode="singleTop" android:exported="false" />
         <activity android:name=".LiveActivity" android:exported="false" />
         <activity android:name=".LivePlayerActivity" android:exported="false" />
@@ -57,6 +58,9 @@
             android:theme="@style/Theme.Mobile" android:screenOrientation="portrait"
             android:windowSoftInputMode="adjustResize" />
         <activity android:name=".mobile.MobileSettingsActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile" android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".mobile.NetLoginActivity" android:exported="false"
             android:theme="@style/Theme.Mobile" android:screenOrientation="portrait"
             android:windowSoftInputMode="adjustResize" />
         <activity android:name=".mobile.MobileMarkActivity" android:exported="false"

@@ -117,6 +117,67 @@ data class PlayLine(
     val names: List<String> = emptyList(),
 )
 
+/**
+ * 剔除采集插件塞进来的「假线路」。
+ *
+ * csp_PanWebShare 这一类插件会挂一条弹幕站入口（名字如「摸鱼弹幕搜索」），
+ * 混在线路里看着像一条备用源，点进去只会走到一个搜索页，拿来当集数还会多出一集。
+ * 名字命中的直接不显示；全是被剔掉的情况保留原样，免得详情页空掉。
+ */
+fun List<PlayLine>.realLines(): List<PlayLine> {
+    val kept = filterNot { l ->
+        l.flag.contains("弹幕") || l.flag.contains("摸鱼")
+    }
+    return kept.ifEmpty { this }
+}
+
+/**
+ * 播放列表的展示名。
+ *
+ * 网盘资源站会把同一部片子的不同网盘分享链塞进同一条线路（夸克 / UC / 百度），
+ * 源又不给集名，直接按「第 N 集」显示就变成「第1集、第2集」——电影尤其离谱。
+ * 所以：整条线路是不同网盘的分享链时按网盘名标成备用源；只有一条地址时就是正片。
+ */
+object EpNames {
+
+    const val FEATURE = "正片"
+
+    /**
+     * 去重后的（地址, 集名）。
+     * 源经常把同一个分享链在同一条线路里重复塞两遍，直接按条数显示就成了「第1集、第1集」。
+     */
+    fun pairs(line: PlayLine): List<Pair<String, String>> {
+        val seen = LinkedHashMap<String, String>()
+        line.urls.forEachIndexed { i, u ->
+            if (u.isBlank() || seen.containsKey(u)) return@forEachIndexed
+            seen[u] = line.names.getOrNull(i).orEmpty()
+        }
+        return seen.map { (u, n) -> u to n }
+    }
+
+    fun urls(line: PlayLine): List<String> = pairs(line).map { it.first }
+
+    /** 不是连续剧：只剩一条地址，或几条不同网盘的备用源 */
+    fun isMovie(line: PlayLine): Boolean {
+        val p = pairs(line)
+        return p.size <= 1 || altLabels(p) != null
+    }
+
+    fun of(line: PlayLine): List<String> {
+        val p = pairs(line)
+        altLabels(p)?.let { return it }
+        if (p.size <= 1) return listOf(FEATURE)
+        return p.mapIndexed { i, e -> e.second.ifBlank { "第${i + 1}集" } }
+    }
+
+    /** 同一线路里每条地址分别来自不同网盘 → 它们是同一部片子的备用源，不是分集 */
+    private fun altLabels(pairs: List<Pair<String, String>>): List<String>? {
+        if (pairs.size < 2 || pairs.size > 4) return null
+        val labels = pairs.map { NetDiskResolver.diskLabel(it.first) ?: return null }
+        return if (labels.toSet().size == labels.size) labels else null
+    }
+}
+
 /** homeContent 返回的分类。parentId 非空表示这是挂在一级分类下的二级分类 */
 data class Category(
     val id: String,
@@ -132,3 +193,32 @@ data class FilterGroup(
 )
 
 data class FilterOption(val name: String = "", val value: String = "")
+
+/** 备注里是「更新至20集 / 4K / HD」这类短标记，超过这个长度才当成简介文本 */
+private const val DESC_FROM_REMARK_MIN = 30
+
+/**
+ * 详情页没给简介时，用列表页带过来的长文本备注兜底。
+ *
+ * 网盘资源站（csp_PanWebShare 这一类）的详情页解析只填了片名/海报/线路，
+ * 简介往往只有列表项里那句备注 —— 直接丢掉就变成「暂无简介」。
+ */
+fun Vod.descrWithFallback(listVod: Vod?): String {
+    if (descr.isNotBlank()) return descr
+    val own = remark.trim()
+    if (own.length >= DESC_FROM_REMARK_MIN) return own
+    val fromList = listVod?.remark?.trim().orEmpty()
+    return if (fromList.length >= DESC_FROM_REMARK_MIN) fromList else ""
+}
+
+/**
+ * 详情页最终显示的简介：站点文本和豆瓣简介里取更完整的那份。
+ *
+ * 网盘资源站的站点文本常常是半截介绍（一两行），豆瓣那 150 字反而完整；
+ * 反过来站点自己给了长简介时也不会被豆瓣的短版本盖掉。
+ */
+fun Vod.descBest(listVod: Vod?): String {
+    val own = descrWithFallback(listVod)
+    val db = DoubanStore.introOf(this)
+    return if (db.length > own.length + 10) db else own
+}

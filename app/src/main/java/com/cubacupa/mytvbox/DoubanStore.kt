@@ -19,17 +19,21 @@ import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 /**
- * 豆瓣评分 / 海报补全。
+ * 豆瓣评分 / 海报 / 简介补全。
  *
  * 两级来源：
  *   1) 站点自带 vod_douban_score（列表接口就带，零成本）
  *   2) 站点没给分的，按 douban_id 走 subject_abstract 补（快，400ms 一个不限流）
  *      站点连 douban_id 都没有的，按片名走 rexxar 搜索，一次把 id/年份/分/海报全拿齐
  *
+ * 简介只在详情页按需取：rexxar 的 /v2/movie|tv/<id> 一次给 intro + 评分 + 海报，
+ * 站点的简介本来就只有网盘资源站会缺，没必要给每一屏列表都花配额。
+ *
  * rexxar 搜索配额很低（十来个请求就 403），所以按名搜索压到 4 秒一个；
  * 被挡了退回 subject_suggest（另一套配额，只给图不给分）。
  *
- * 缓存落 SharedPreferences：scores / covers 两个表，key 是 `d<doubanId>` 或 `n:<片名>|<年份>`。
+ * 缓存落 SharedPreferences：scores / covers / intros 三个表，
+ * key 是 `d<doubanId>` 或 `n:<片名>|<年份>`。
  */
 object DoubanStore {
 
@@ -37,6 +41,7 @@ object DoubanStore {
     private const val PREF = "tvbox_douban"
     private const val K_SCORE = "scores"
     private const val K_COVER = "covers"
+    private const val K_INTRO = "intros"
     private const val K_COOKIE = "cookie"
 
     /** 必须是浏览器 UA：okhttp 默认 UA 会被豆瓣判非法请求 */
@@ -47,6 +52,8 @@ object DoubanStore {
     private const val GAP_SCORE = 400L
     private const val GAP_NAME = 4_000L
     private const val RETRY_NAME = 12_000L
+    /** 详情页强制补分的节流：同一个键 5 分钟内只强推一次 */
+    private const val FORCE_GAP = 5 * 60_000L
 
     /** 登录态（Cookie 里有 dbcl2）配额宽松：按名搜索开 3 路并发，每路间隔缩到 1.5s。
      *  游客态仍是单路 4s —— 十来个请求就会 403。 */
@@ -68,12 +75,21 @@ object DoubanStore {
     /** 多路并发会同时读写，用并发容器 */
     private val scores = java.util.concurrent.ConcurrentHashMap<String, Double>()
     private val covers = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private val intros = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** 待补分的豆瓣 id */
     private val scoreQ = ArrayDeque<ById>()
+    /** 待补简介的豆瓣 id（只有详情页会往里塞） */
+    private val infoQ = ArrayDeque<ById>()
+    /** 没有 douban_id 但等着补简介的片子：nameKey → "片名\t年份"，按名搜到 id 后转进 infoQ */
+    private val wantInfo = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** 待按名搜索的片子，元素是 "片名\t年份\t重试次数" */
     private val nameQ = ArrayDeque<String>()
     private val triedScore = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val triedName = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** id 有效但确实没有评分（未上映/新片），不再为它排队按名搜 */
+    private val noRate = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** force() 的节流表：缓存键 → 上次强推时间 */
+    private val forcedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private var worker: Job? = null
     private var saveJob: Job? = null
     private var dirty = false
@@ -91,8 +107,11 @@ object DoubanStore {
             JSONObject(p.getString(K_COVER, "{}").orEmpty()).let { o ->
                 for (k in o.keys()) covers[k] = o.optString(k)
             }
+            JSONObject(p.getString(K_INTRO, "{}").orEmpty()).let { o ->
+                for (k in o.keys()) intros[k] = o.optString(k)
+            }
         }
-        Log.i(TAG, "缓存：${scores.size} 个分 / ${covers.size} 张图")
+        Log.i(TAG, "缓存：${scores.size} 个分 / ${covers.size} 张图 / ${intros.size} 条简介")
     }
 
     // ---------------- 查询 ----------------
@@ -115,6 +134,16 @@ object DoubanStore {
         }
         val nk = nameKey(v.name, v.year)
         if (nk.isNotEmpty()) covers[nk]?.takeIf { it.isNotBlank() }?.let { return it }
+        return ""
+    }
+
+    /** 站点没给简介时用豆瓣的；没有就返回空串，由界面自己写「暂无简介」 */
+    fun introOf(v: Vod): String {
+        if (v.doubanId.isNotBlank()) {
+            intros["d${v.doubanId}"]?.takeIf { it.isNotBlank() }?.let { return it }
+        }
+        val nk = nameKey(v.name, v.year)
+        if (nk.isNotEmpty()) intros[nk]?.takeIf { it.isNotBlank() }?.let { return it }
         return ""
     }
 
@@ -162,15 +191,30 @@ object DoubanStore {
         worker = scope.launch {
             repeat(lanes) { launch { lane(gapName, gapScore) } }
         }
+        // lane 全部退出时队列里可能刚被塞进新片（warm 与收尾撞车），补一次
+        worker?.invokeOnCompletion {
+            if (hasPending()) kick()
+        }
     }
 
-    /** 一条通道：优先清补分队列（subject_abstract 便宜），再按名搜。多通道共享两个队列。 */
+    private fun hasPending(): Boolean = synchronized(lock) {
+        scoreQ.isNotEmpty() || infoQ.isNotEmpty() || nameQ.isNotEmpty()
+    }
+
+    /** 一条通道：优先清补分队列（subject_abstract 便宜），再补简介，最后按名搜。多通道共享队列。 */
     private suspend fun lane(gapName: Long, gapScore: Long) {
+        val gapInfo = if (hasCookie()) 400L else 900L
         while (true) {
             val byId = synchronized(lock) { scoreQ.removeFirstOrNull() }
             if (byId != null) {
                 runCatching { fetchScore(byId) }.onFailure { Log.w(TAG, "取分失败 ${byId.id}: ${it.message}") }
                 delay(gapScore)
+                continue
+            }
+            val info = synchronized(lock) { infoQ.removeFirstOrNull() }
+            if (info != null) {
+                runCatching { fetchInfo(info) }.onFailure { Log.w(TAG, "取简介失败 ${info.id}: ${it.message}") }
+                delay(gapInfo)
                 continue
             }
             val raw = synchronized(lock) { nameQ.removeFirstOrNull() }
@@ -182,8 +226,53 @@ object DoubanStore {
                 delay(gapName)
                 continue
             }
-            break
+            // 队列都空，但可能刚好有别的线程正在入队，缓一下再确认
+            delay(40)
+            if (!hasPending()) break
         }
+    }
+
+    /**
+     * 详情页专用：用户已经点进来了，这部片一定要查一次，插到队首。
+     *
+     * 和 warm 的区别是绕开 triedName/triedScore —— 之前那一轮如果因为限流被放弃，
+     * 光靠 warm 永远不会再试。同一进程内同一个键 5 分钟只强推一次，避免反复进出详情页刷豆瓣。
+     *
+     * @param intro 站点连简介都没有（网盘资源站常见）时传 true，顺带按 id 取一次豆瓣简介
+     */
+    fun force(v: Vod, intro: Boolean = false) {
+        if (prefs == null) return
+        val needScore = scoreOf(v).isEmpty()
+        val needIntro = intro && introOf(v).isEmpty()
+        if (!needScore && !needIntro) return
+        val now = System.currentTimeMillis()
+        val id = v.doubanId.trim()
+        val nk = nameKey(v.name, v.year)
+        if (id.isBlank() && nk.isEmpty()) return
+        // 要分和要简介是两次不同的请求，节流键分开记，互不占用
+        val key = (if (id.isNotBlank()) "d$id" else nk) + if (needIntro) "|i" else "|s"
+        val last = forcedAt[key]
+        if (last != null && now - last < FORCE_GAP) return
+        forcedAt[key] = now
+
+        if (id.isNotBlank()) {
+            if (needScore) {
+                triedScore.remove(id)
+                synchronized(lock) { scoreQ.addFirst(ById(id, v.name.trim(), v.year.trim())) }
+            }
+            if (needIntro) {
+                synchronized(lock) { infoQ.addFirst(ById(id, v.name.trim(), v.year.trim())) }
+            }
+            kick()
+            return
+        }
+        // 没有 douban_id：按名搜出 id 后，lookupName 会把它转进 infoQ
+        if (needIntro) wantInfo[nk] = v.name.trim() + "\t" + v.year.trim()
+        triedName.remove(nk)
+        // attempt=0：详情页这次请求可能是网络抖动（电视盒子上很常见），允许它 12 秒后再试一次；
+        // 只重试一次就停，不会像 warm 那样无限排队
+        synchronized(lock) { nameQ.addFirst(v.name.trim() + "\t" + v.year.trim() + "\t0") }
+        kick()
     }
 
     fun addListener(l: () -> Unit) {
@@ -196,15 +285,29 @@ object DoubanStore {
 
     // ---------------- 网络 ----------------
 
-    /** 按 id 取分：movie.douban.com/j/subject_abstract，实测连发不限流。
-     *  id 拿不到分（站点给的 id 不是豆瓣 id 很常见）就退回按名搜，别让一条死路堵死整屏。 */
+    /**
+     * 按 id 取分：movie.douban.com/j/subject_abstract，实测连发不限流。
+     *
+     * 三种结果要分开对待：
+     *   - 有 rate：直接存；
+     *   - subject 有标题但 rate 为空：id 是真的，只是未上映/新片还没开分。**别再按名搜**，
+     *     否则一次列表能排出二十多个按名搜索，把详情页真正要查的那部堵在后面；
+     *   - 连 subject 都没有：站点给的 id 根本不是豆瓣 id，这时才退回按名搜。
+     */
     private fun fetchScore(p: ById) {
         val text = get("https://movie.douban.com/j/subject_abstract?subject_id=${p.id}", REF_MOVIE)
-        val rate = text?.let {
-            runCatching { JSONObject(it).optJSONObject("subject")?.optString("rate") }.getOrNull()
-        }?.trim()?.toDoubleOrNull()
+        val subj = text?.let {
+            runCatching { JSONObject(it).optJSONObject("subject") }.getOrNull()
+        }
+        val rate = subj?.optString("rate").orEmpty().trim().toDoubleOrNull()
         if (rate != null && rate > 0 && rate <= 10) {
-            putScore("d${p.id}", rate)
+            putScoreBoth(p, rate)
+            return
+        }
+        val title = subj?.optString("title").orEmpty().trim()
+        if (title.isNotBlank()) {
+            noRate.add(p.id)
+            Log.i(TAG, "id 有效但暂无评分 ${p.id}（$title）")
             return
         }
         Log.i(TAG, "id 取不到分 ${p.id}（${p.name}），改按名搜")
@@ -223,20 +326,25 @@ object DoubanStore {
     private suspend fun lookupName(name: String, year: String, attempt: Int) {
         val q = cleanTitle(name)
         if (q.length < 2) return
+        val nk = nameKey(name, year)
 
         var hit: Cand? = null
         var hitQ = q
-        hit = pick(runCatching { suggest(q) }.getOrDefault(emptyList()), q, year)
+        // 请求本身抛异常（盒子网络抖动 / 超时）时 runCatching 会吞掉，留下日志好定位
+        hit = pick(suggestOrEmpty(q), q, year)
         if (hit == null) {
             val alt = lightTitle(name)
             if (alt.length >= 2 && alt != q) {
-                hit = pick(runCatching { suggest(alt) }.getOrDefault(emptyList()), alt, year)
+                hit = pick(suggestOrEmpty(alt), alt, year)
                 hitQ = alt
             }
         }
         if (hit == null) {
-            if (attempt < 1) {
-                delay(RETRY_NAME)   // 多半是限流，缓一缓再来一次
+            // 详情页在等简介的片子多给一次机会：限流时搜不到，隔半分钟通常就恢复了
+            val maxAttempt = if (nk.isNotEmpty() && wantInfo.containsKey(nk)) 2 else 1
+            if (attempt < maxAttempt) {
+                delay(if (attempt == 0) RETRY_NAME else RETRY_NAME * 2)
+                Log.i(TAG, "按名搜索重试 ${attempt + 1}/$maxAttempt：$name")
                 synchronized(lock) { nameQ.addLast(name.trim() + "\t" + year.trim() + "\t" + (attempt + 1)) }
             } else {
                 Log.i(TAG, "按名仍搜不到：$name / $hitQ")
@@ -244,7 +352,6 @@ object DoubanStore {
             return
         }
 
-        val nk = nameKey(name, year)
         if (hit.id.isNotBlank()) {
             if (hit.score > 0) putScore("d${hit.id}", hit.score)
             if (hit.cover.isNotBlank()) putCover("d${hit.id}", hit.cover)
@@ -259,7 +366,65 @@ object DoubanStore {
             if (hit.score > 0) putScore(nk, hit.score)
             if (hit.cover.isNotBlank()) putCover(nk, hit.cover)
         }
+        // 详情页缺简介在等着：id 一拿到就顺手补一次（movie 找不到会再试 tv）
+        if (hit.id.isNotBlank() && wantInfo.remove(nk) != null) {
+            Log.i(TAG, "详情页要简介：$name → ${hit.id}")
+            synchronized(lock) { infoQ.addLast(ById(hit.id, name.trim(), year.trim())) }
+            kick()
+        }
     }
+
+    /**
+     * 详情信息：rexxar 的分集详情一次给简介 + 评分 + 海报。
+     *
+     * 电影走 /v2/movie，剧集走 /v2/tv，id 类型搞错那个端点会 404，所以两个都试一次。
+     * 简介是富文本（一堆 <p>），进缓存前先洗成纯文本，界面两端都不用再处理。
+     */
+    private fun fetchInfo(p: ById) {
+        val ref = "https://movie.douban.com/subject/${p.id}/"
+        val o = json("https://m.douban.com/rexxar/api/v2/movie/${p.id}?for_mobile=1", ref)
+            ?: json("https://m.douban.com/rexxar/api/v2/tv/${p.id}?for_mobile=1", ref)
+            ?: return
+        val nk = nameKey(p.name, p.year)
+        val intro = stripText(o.optString("intro"))
+        if (intro.isNotBlank()) {
+            putIntro("d${p.id}", intro)
+            if (nk.isNotEmpty()) putIntro(nk, intro)
+        }
+        Log.i(TAG, "简介 ${p.id}（${p.name}）${intro.length} 字")
+        val score = o.optJSONObject("rating")?.optDouble("value", 0.0) ?: 0.0
+        if (score > 0 && score <= 10) putScoreBoth(p, score)
+        val cover = upscale(
+            o.optString("cover_url").ifBlank {
+                o.optJSONObject("pic")?.optString("large").orEmpty()
+            },
+        )
+        if (cover.isNotBlank()) {
+            putCover("d${p.id}", cover)
+            if (nk.isNotEmpty()) putCover(nk, cover)
+        }
+    }
+
+    private fun json(url: String, referer: String): JSONObject? {
+        val s = get(url, referer) ?: return null
+        return runCatching { JSONObject(s) }.getOrNull()?.takeIf { it.has("id") || it.has("intro") }
+    }
+
+    /** 豆瓣简介带 <p> 与实体符号，洗成纯文本 */
+    private fun stripText(s: String): String {
+        if (s.isBlank()) return ""
+        val noTags = s.replace(Regex("<[^>]+>"), " ")
+        val plain = runCatching {
+            androidx.core.text.HtmlCompat.fromHtml(
+                noTags, androidx.core.text.HtmlCompat.FROM_HTML_MODE_LEGACY,
+            ).toString()
+        }.getOrDefault(noTags)
+        return plain.replace('\u00a0', ' ').replace(Regex("\\s+"), " ").trim()
+    }
+
+    private fun suggestOrEmpty(q: String): List<Cand> =
+        runCatching { suggest(q) }.onFailure { Log.w(TAG, "suggest 失败 $q: ${it.message}") }
+            .getOrDefault(emptyList())
 
     private data class Cand(
         val id: String = "",
@@ -392,6 +557,24 @@ object DoubanStore {
         changed()
     }
 
+    private fun putIntro(key: String, text: String) {
+        if (text.isBlank() || intros[key] == text) return
+        intros[key] = text
+        changed()
+    }
+
+    /**
+     * 评分要按两个键都存一份。
+     *
+     * 只存 `d<id>` 的话，没带 douban_id 的站点（网盘资源站基本都是）界面按片名找不到分，
+     * 明明抓到了却显示「无评分」。
+     */
+    private fun putScoreBoth(p: ById, v: Double) {
+        putScore("d${p.id}", v)
+        val nk = nameKey(p.name, p.year)
+        if (nk.isNotEmpty()) putScore(nk, v)
+    }
+
     private fun changed() {
         dirty = true
         main.post {
@@ -413,7 +596,13 @@ object DoubanStore {
         scores.forEach { (k, v) -> so.put(k, v) }
         val co = JSONObject()
         covers.forEach { (k, v) -> co.put(k, v) }
-        p.edit().putString(K_SCORE, so.toString()).putString(K_COVER, co.toString()).apply()
+        val io = JSONObject()
+        intros.forEach { (k, v) -> io.put(k, v) }
+        p.edit()
+            .putString(K_SCORE, so.toString())
+            .putString(K_COVER, co.toString())
+            .putString(K_INTRO, io.toString())
+            .apply()
     }
 
     // ---------------- 片名归一化 ----------------

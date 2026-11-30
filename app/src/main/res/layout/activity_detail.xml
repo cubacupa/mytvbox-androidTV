@@ -104,9 +104,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:ellipsize="end"
                     android:lineSpacingExtra="4dp"
-                    android:maxLines="3"
                     android:textColor="#9C9CA8"
                     android:textSize="11.5sp" />
 

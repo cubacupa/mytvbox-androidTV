@@ -18,6 +18,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import com.cubacupa.mytvbox.mobile.NetLoginActivity
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -83,6 +84,8 @@ class SettingsActivity : AppCompatActivity() {
     // 顶栏胶囊
     private lateinit var siteCountChip: TextView
     private lateinit var liveCountChip: TextView
+    // 豆瓣和网盘登录
+    private lateinit var netLoginList: LinearLayout
 
     private var pushJob: Job? = null
     private var kzJob: Job? = null
@@ -119,6 +122,7 @@ class SettingsActivity : AppCompatActivity() {
         restoreBtn = findViewById(R.id.restoreBtn)
         siteCountChip = findViewById(R.id.siteCountChip)
         liveCountChip = findViewById(R.id.liveCountChip)
+        netLoginList = findViewById(R.id.netLoginList)
 
         NavBar.build(this, navBar, NavBar.SETTINGS)
 
@@ -197,6 +201,7 @@ class SettingsActivity : AppCompatActivity() {
         renderNow()
         renderLive()
         renderPin()
+        renderNetLogin()
         renderSites()
         renderSaved()
         renderKazumi()
@@ -440,6 +445,56 @@ class SettingsActivity : AppCompatActivity() {
         )
     }
 
+    /** 豆瓣 + 四家网盘：每家一行，点进去对应扫码页 */
+    private fun renderNetLogin() {
+        netLoginList.removeAllViews()
+        for (d in NetLoginActivity.ALL_DISKS) {
+            val on = NetLoginActivity.isLogged(this, d)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6)
+                }
+                setPadding(dp(10), dp(8), dp(8), dp(8))
+                background = ContextCompat.getDrawable(this@SettingsActivity, R.drawable.btn_ghost_bg)
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { TvNetLoginActivity.open(this@SettingsActivity, d.key) }
+            }
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            col.addView(TextView(this).apply {
+                text = d.name
+                textSize = 13f
+                setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_primary))
+            })
+            col.addView(TextView(this).apply {
+                text = if (on) "已登录" else "未登录"
+                textSize = 11f
+                setTextColor(ContextCompat.getColor(this@SettingsActivity,
+                    if (on) R.color.green_ok else R.color.text_dim))
+            })
+            row.addView(col)
+            row.addView(TextView(this).apply {
+                text = if (on) "管理" else "登录"
+                textSize = 12f
+                gravity = android.view.Gravity.CENTER
+                setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.accent_text))
+                setPadding(dp(12), 0, dp(4), 0)
+            })
+            netLoginList.addView(row)
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::netLoginList.isInitialized) renderNetLogin()
+    }
+
     // ---------------- 资源站 ----------------
 
     private fun renderSites() {
@@ -460,7 +515,7 @@ class SettingsActivity : AppCompatActivity() {
         }
         val isDefault = BuiltinDefault.isBuiltinUrl(ConfigRepository.getConfigUrl(this))
         val curKey = ConfigRepository.getSiteKey(this)
-        val collectedApis = MySitesStore.collected(this).map { MySitesStore.normApi(it.api) }.toSet()
+        val collectedApis = MySitesStore.collected(this).map { MySitesStore.siteId(it) }.toSet()
         cfg.sites.filter { it.name.isNotBlank() }.forEach { s ->
             val row = layoutInflater.inflate(R.layout.item_saved, siteList, false)
             row.findViewById<TextView>(R.id.savedName).text = s.name
@@ -518,7 +573,7 @@ class SettingsActivity : AppCompatActivity() {
                     afterDefaultListChange(btn.tag as String, rowIndex)
                 }
             } else {
-                val has = MySitesStore.normApi(s.api) in collectedApis
+                val has = MySitesStore.siteId(s) in collectedApis
                 btn.text = if (has) "已收录" else "收进Default"
                 btn.setTextColor(ContextCompat.getColor(this, R.color.pill_text))
                 btn.setOnClickListener {
@@ -573,21 +628,19 @@ class SettingsActivity : AppCompatActivity() {
         probeStatus.text = "准备体检…"
         lifecycleScope.launch {
             val cfg = ConfigRepository.cachedConfig(this@SettingsActivity)
+            // 只体检下面列表里真正显示出来的这批资源站（和 renderSites 同一份清单）：
+            // 不碰接口地址簿里的其它接口，也不碰直播源
+            val shown = cfg?.sites?.filter { it.name.isNotBlank() }.orEmpty()
             val names = mutableMapOf<String, String>()
-            val targets = ConfigRepository.saved(this@SettingsActivity).map { it.url }.toMutableList()
-            ConfigRepository.saved(this@SettingsActivity).forEach { names[it.url] = it.name }
-            val spiderSites = cfg?.sites?.filter { it.isSpider && it.spiderClass != null }.orEmpty()
-            cfg?.sites?.forEach { s ->
+            val targets = mutableListOf<String>()
+            val spiderSites = shown.filter { it.isSpider && it.spiderClass != null }
+            shown.forEach { s ->
                 if (s.isSpider && s.spiderClass != null) return@forEach
                 val t = SourceProbe.targetOf(s)
                 if (t.isNotBlank()) {
                     targets += t
                     if (!names.containsKey(t)) names[t] = s.name
                 }
-            }
-            cfg?.lives?.forEach { l ->
-                targets += l.url
-                if (!names.containsKey(l.url)) names[l.url] = l.name
             }
             val httpTodo = targets.filter { it.startsWith("http", true) }
                 .distinct().count { SourceProbe.result(it) == null }

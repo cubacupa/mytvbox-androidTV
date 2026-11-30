@@ -16,15 +16,20 @@ import androidx.core.widget.NestedScrollView
 import androidx.lifecycle.lifecycleScope
 import coil.load
 import com.cubacupa.mytvbox.DoubanStore
+import com.cubacupa.mytvbox.EpNames
+import com.cubacupa.mytvbox.NetDiskResolver
 import com.cubacupa.mytvbox.NetUrl
 import com.cubacupa.mytvbox.PlayLauncher
 import com.cubacupa.mytvbox.PlayProgress
 import com.cubacupa.mytvbox.R
 import com.cubacupa.mytvbox.Site
 import com.cubacupa.mytvbox.TvConfig
+import com.cubacupa.mytvbox.Trace
+import com.cubacupa.mytvbox.realLines
 import com.cubacupa.mytvbox.Vod
 import com.cubacupa.mytvbox.VodMark
 import com.cubacupa.mytvbox.VodMarkStore
+import com.cubacupa.mytvbox.descBest
 import kotlinx.coroutines.launch
 
 /** 手机详情页：海报头图 + 信息 + 播放/收藏 + 线路 + 选集，整页可滚动 */
@@ -68,6 +73,10 @@ class MobileDetailActivity : AppCompatActivity() {
         buildUi()
         applyVod(p.second)
         DoubanStore.addListener(doubanListener)
+        // 列表页的批量补分可能还没轮到这部片，详情页自己再排一次；force 独占队首。
+        // 简介也一起要：站点那半截介绍不如豆瓣完整，豆瓣的存了缓存也不会重复请求
+        DoubanStore.warm(listOf(p.second))
+        DoubanStore.force(p.second, intro = true)
         loadDetail()
     }
 
@@ -215,7 +224,8 @@ class MobileDetailActivity : AppCompatActivity() {
         val score = DoubanStore.scoreOf(v)
         (body.findViewById(1002) as TextView).text = listOf(v.year, clean(v.type), if (score.isNotBlank()) "豆瓣 $score" else "")
             .filter { it.isNotBlank() }.joinToString(" · ")
-        (body.findViewById(1003) as TextView).text = clean(v.descr).ifBlank { "暂无简介" }
+        (body.findViewById(1003) as TextView).text =
+            clean(v.descBest(vod)).ifBlank { "暂无简介" }
         val raw = v.pic.ifBlank { DoubanStore.coverOf(v) }
         val net = NetUrl.parse(raw)
         if (net.url.isBlank()) poster.setImageDrawable(null)
@@ -246,7 +256,9 @@ class MobileDetailActivity : AppCompatActivity() {
                 null
             }
             if (isFinishing) return@launch
-            val result = d ?: v
+            val raw = d ?: v
+            // 插件塞的弹幕搜索入口不是片源，线路和集数都按剔完的算
+            val result = raw.copy(lines = raw.lines.realLines())
             full = result
             VodMarkStore.patchHistory(this@MobileDetailActivity, s.key, v.id, result.type, result.pic)
             lineIdx = defaultLine(result)
@@ -282,8 +294,15 @@ class MobileDetailActivity : AppCompatActivity() {
     private fun renderEps() {
         val v = full ?: return
         val line = v.lines.getOrNull(lineIdx) ?: return
-        val names = line.urls.indices.map { i -> line.names.getOrNull(i) ?: "第${i + 1}集" }
-        epTitle.text = "选集 · 共 ${names.size} 集"
+        val names = EpNames.of(line)
+        Trace.i("eps", "flag=${line.flag} urls=${line.urls.size} " +
+            "disks=${line.urls.map { NetDiskResolver.diskLabel(it) ?: "-" }} names=$names")
+        epTitle.text = when {
+            !EpNames.isMovie(line) -> "选集 · 共 ${names.size} 集"
+            // 电影只有一条正片，标题写「正片」会和下面那个按钮重复，统一叫「选集」
+            names.size == 1 -> "选集"
+            else -> "线路 · 共 ${names.size} 条备用源"
+        }
         epBox.removeAllViews()
         if (names.isEmpty()) {
             epBox.addView(MUi.text(this, "暂无可用剧集", 13f, R.color.m_text_3).apply {
@@ -325,14 +344,21 @@ class MobileDetailActivity : AppCompatActivity() {
     }
 
     private fun updatePlayBtn() {
-        playBtn.text = if (lastEp.isNotBlank()) "继续观看 · $lastEp" else "播放"
+        val line = (full ?: vod)?.lines?.getOrNull(lineIdx)
+        // 电影/备用源只有一个正片，别再拼「· 第1集」这种旧记录里的集名
+        val movie = line != null && EpNames.isMovie(line)
+        playBtn.text = when {
+            lastEp.isBlank() -> "播放"
+            movie -> "继续观看"
+            else -> "继续观看 · $lastEp"
+        }
     }
 
     /** 点主按钮：看过的最后一集就在当前线路里就从它接着看 */
     private fun continuePlay() {
         val v = full ?: vod ?: return
         val line = v.lines.getOrNull(lineIdx) ?: return
-        val names = line.urls.indices.map { i -> line.names.getOrNull(i) ?: "第${i + 1}集" }
+        val names = EpNames.of(line)
         val i = if (lastEp.isBlank()) -1 else names.indexOf(lastEp)
         play(if (i >= 0) i else 0)
     }
@@ -341,20 +367,26 @@ class MobileDetailActivity : AppCompatActivity() {
         val v = full ?: vod ?: return
         val s = site ?: return
         val line = v.lines.getOrNull(lineIdx) ?: return
-        val url = line.urls.getOrNull(i) ?: return
-        val epName = line.names.getOrNull(i) ?: "第${i + 1}集"
+        val url = EpNames.urls(line).getOrNull(i) ?: return
+        val names = EpNames.of(line)
+        val epName = names.getOrNull(i) ?: EpNames.FEATURE
+        val movie = EpNames.isMovie(line)
         val progId = PlayProgress.makeId(s.key, v.id, line.flag, epName)
         launcher.play(
             owner = s, flag = line.flag, directUrl = url,
-            label = "${v.name} · $epName",
+            label = if (epName == EpNames.FEATURE) v.name else "${v.name} · $epName",
             progId = progId,
-            eps = line.urls, epNames = line.names, epIdx = i,
+            // 电影/备用源没有上下集，传空列表让播放页不显示集徽标和上下集按钮
+            eps = if (movie) emptyList() else EpNames.urls(line),
+            epNames = if (movie) emptyList() else names,
+            epIdx = if (movie) -1 else i,
             progBase = PlayProgress.base(s.key, v.id, line.flag),
             nameBase = v.name,
             mobile = true,
             onResult = { ok ->
                 if (ok) {
-                    VodMarkStore.addHistory(this, VodMark(s.key, s.name, v, remarks = "$epName · ${line.flag}"))
+                    val remark = if (epName == EpNames.FEATURE) line.flag else "$epName · ${line.flag}"
+                    VodMarkStore.addHistory(this, VodMark(s.key, s.name, v, remarks = remark))
                     renderFav()
                 }
             },

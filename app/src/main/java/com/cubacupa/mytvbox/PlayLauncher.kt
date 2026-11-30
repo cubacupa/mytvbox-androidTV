@@ -96,7 +96,33 @@ class PlayLauncher(
                 var kind = ""
                 Trace.i("play", "page=$finalUrl parse=$parse headers=$headers")
 
-                if (parse != "1" && PlayerEngine.looksDirect(finalUrl)) {
+                // 网盘分享链：WebView 嗅探抓不到（唤起原生 App / 鉴权 XHR），
+                // 直接用已登录 cookie 走网盘官方 API 转存 + 拿在线播放直链。
+                var apiResolved = false
+                if (isNetDiskShare(finalUrl)) {
+                    onStatus("网盘解析中…")
+                    Trace.i("play", "NETDISK try $finalUrl")
+                    val r = NetDiskResolver.resolve(finalUrl)
+                    if (r != null && r.url.isNotBlank()) {
+                        finalUrl = r.url
+                        headers = r.headers
+                        kind = "MP4"
+                        apiResolved = true
+                        Trace.i("play", "NETDISK OK $finalUrl")
+                    } else {
+                        val why = NetDiskResolver.lastError
+                        val tip = if (why.isBlank()) "网盘解析失败" else "网盘解析失败：$why"
+                        onStatus(tip)
+                        Toast.makeText(activity, tip, Toast.LENGTH_LONG).show()
+                        Trace.i("play", "NETDISK fail $finalUrl why=$why")
+                        return@launch
+                    }
+                }
+
+                // 已经是网盘 API 给的直链，别再丢进 WebView 嗅探
+                if (apiResolved) {
+                    Trace.i("play", "NETDISK 直链直接起播，跳过嗅探")
+                } else if (parse != "1" && PlayerEngine.looksDirect(finalUrl)) {
                     // 探测：源站常按 UA 区分，okhttp 的 UA 有时直接吃回错误页
                     val chk = probe(finalUrl, headers)
                     kind = chk.kind
@@ -112,12 +138,12 @@ class PlayLauncher(
                         if (chk2.kind in STREAM_KINDS) { headers = alt; kind = chk2.kind }
                         else if (chk.kind == "HTML" || chk2.kind == "HTML") {
                             onStatus("解析播放地址…")
-                            val sniffed = withTimeoutOrNull(30_000) {
+                            val sniffed = withTimeoutOrNull(70_000) {
                                 SniffActivity.sniff(activity, finalUrl, headers)
                             }
-                            if (!sniffed.isNullOrBlank()) {
-                                finalUrl = sniffed
-                                headers = emptyMap()
+                            if (sniffed != null) {
+                                finalUrl = sniffed.url
+                                headers = headers + sniffed.headers
                             }
                         }
                     }
@@ -128,9 +154,9 @@ class PlayLauncher(
                     } catch (e: Throwable) {
                         null
                     }
-                    if (!sniffed.isNullOrBlank()) {
-                        finalUrl = sniffed
-                        headers = emptyMap()
+                    if (sniffed != null) {
+                        finalUrl = sniffed.url
+                        headers = headers + sniffed.headers
                     } else if (parse == "1") {
                         onStatus("解析失败，换个来源试试")
                         Toast.makeText(activity, "这个来源需要网页解析，没抓到地址", Toast.LENGTH_LONG).show()
@@ -194,5 +220,10 @@ class PlayLauncher(
 
     companion object {
         private val STREAM_KINDS = setOf("HLS", "MP4", "TS")
+        private val NET_DISK = Regex(
+            "pan\\.baidu\\.com|pan\\.quark\\.cn|drive\\.uc\\.cn|www\\.aliyundrive\\.com|www\\.alipan\\.com",
+            RegexOption.IGNORE_CASE,
+        )
+        private fun isNetDiskShare(url: String) = NET_DISK.containsMatchIn(url)
     }
 }

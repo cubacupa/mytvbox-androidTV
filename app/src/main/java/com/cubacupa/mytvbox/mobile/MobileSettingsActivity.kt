@@ -14,14 +14,11 @@ import androidx.core.widget.NestedScrollView
 import androidx.lifecycle.lifecycleScope
 import com.cubacupa.mytvbox.BuiltinDefault
 import com.cubacupa.mytvbox.ConfigRepository
-import com.cubacupa.mytvbox.DoubanStore
 import com.cubacupa.mytvbox.KazumiStore
 import com.cubacupa.mytvbox.LiveApi
 import com.cubacupa.mytvbox.MySitesStore
 import com.cubacupa.mytvbox.R
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 /** 手机设置页：点播接口 / 体检 / 直播源 / 豆瓣 / Kazumi 规则 */
 class MobileSettingsActivity : AppCompatActivity() {
@@ -38,9 +35,8 @@ class MobileSettingsActivity : AppCompatActivity() {
     private lateinit var savedBox: LinearLayout
     private lateinit var sitesBox: LinearLayout
     private lateinit var ruleBox: LinearLayout
+    private lateinit var netDiskBox: LinearLayout
     private var importing = false
-    private lateinit var doubanInput: EditText
-    private lateinit var doubanStatus: TextView
 
     companion object {
         fun open(ctx: Context) = ctx.startActivity(Intent(ctx, MobileSettingsActivity::class.java))
@@ -61,17 +57,13 @@ class MobileSettingsActivity : AppCompatActivity() {
         addLiveBlock()
         addSavedBlock()
         addSitesBlock()
-        addDoubanBlock()
+        addNetDiskBlock()
         addRuleBlock()
         renderRules()
     }
 
     override fun onResume() {
         super.onResume()
-        if (::doubanStatus.isInitialized) {
-            doubanStatus.text = if (DoubanStore.hasCookie()) "当前：已保存 Cookie" else "当前：未登录（游客配额）"
-            doubanInput.setText(DoubanStore.cookie())
-        }
         if (::cfgStatus.isInitialized) {
             cfgStatus.text = configStatusText()
             cfgUrl.setText(ConfigRepository.getConfigUrl(this))
@@ -80,6 +72,7 @@ class MobileSettingsActivity : AppCompatActivity() {
         refreshLiveStatus()
         renderSaved()
         renderSites()
+        if (::netDiskBox.isInitialized) renderNetDisks()
     }
 
     private fun section(title: String): LinearLayout {
@@ -286,48 +279,56 @@ class MobileSettingsActivity : AppCompatActivity() {
         }
     }
 
-    private fun addDoubanBlock() {
-        val box = section("豆瓣登录")
-        box.addView(MUi.text(this,
-            "不登录也能用，但海报和评分会被限流；贴一段登录后的 Cookie 更稳",
+    /** 豆瓣 + 网盘登录：App 级，一次登录换源通用 */
+    private fun addNetDiskBlock() {
+        netDiskBox = section("豆瓣和网盘登录")
+        netDiskBox.addView(MUi.text(this,
+            "扫码登录一次，各站共用；换接口不用重新登录",
             12f, R.color.m_text_3).apply {
-            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply {
+            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply {
                 bottomMargin = MUi.dp(this@MobileSettingsActivity, 8)
             }
         })
-        val input = field("浏览器 Cookie（含 bid 与 dbcl2）", DoubanStore.cookie())
-        doubanInput = input
-        box.addView(input)
-        val status = MUi.text(this,
-            if (DoubanStore.hasCookie()) "当前：已保存 Cookie" else "当前：未登录（游客配额）",
-            12f, R.color.m_text_3).apply {
-            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply {
-                topMargin = MUi.dp(this@MobileSettingsActivity, 8)
-            }
+        body.addView(netDiskBox)
+        renderNetDisks()
+    }
+
+    private fun renderNetDisks() {
+        if (!::netDiskBox.isInitialized) return
+        netDiskBox.findViewWithTag<LinearLayout>("netdisk_list")?.let { netDiskBox.removeView(it) }
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "netdisk_list"
+            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP)
         }
-        doubanStatus = status
-        box.addView(status)
-        box.addView(action("保存并验证") {
-            val raw = input.text.toString().trim()
-            if (raw.isBlank()) {
-                DoubanStore.saveCookie("")
-                status.text = "当前：未登录（游客配额）"
-                Toast.makeText(this, "已清空 Cookie", Toast.LENGTH_SHORT).show()
-                return@action
+        for (d in NetLoginActivity.ALL_DISKS) {
+            val on = NetLoginActivity.isLogged(this, d)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply { topMargin = MUi.dp(this@MobileSettingsActivity, 6) }
+                setPadding(MUi.dp(this@MobileSettingsActivity, 10), MUi.dp(this@MobileSettingsActivity, 7),
+                    MUi.dp(this@MobileSettingsActivity, 8), MUi.dp(this@MobileSettingsActivity, 7))
+                background = MUi.round(this@MobileSettingsActivity,
+                    MUi.color(this@MobileSettingsActivity, R.color.m_surface_2), 10)
+                isClickable = true
+                setOnClickListener { NetLoginActivity.open(this@MobileSettingsActivity, d.key) }
             }
-            status.text = "正在验证…"
-            lifecycleScope.launch {
-                val err = withContext(Dispatchers.IO) { DoubanStore.verifyCookie(raw) }
-                if (err == null) {
-                    DoubanStore.saveCookie(raw)
-                    status.text = "当前：Cookie 可用"
-                    Toast.makeText(this@MobileSettingsActivity, "已保存", Toast.LENGTH_SHORT).show()
-                } else {
-                    status.text = "当前：验证失败（$err）"
-                }
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
             }
-        })
-        body.addView(box)
+            col.addView(MUi.text(this, d.name, 13f, R.color.m_text, bold = on))
+            col.addView(MUi.text(this, if (on) "已登录" else "未登录", 11f,
+                if (on) R.color.m_accent else R.color.m_text_3))
+            row.addView(col)
+            row.addView(MUi.text(this, if (on) "管理" else "登录", 12f, R.color.m_accent).apply {
+                gravity = Gravity.CENTER
+                setPadding(MUi.dp(this@MobileSettingsActivity, 12), 0, MUi.dp(this@MobileSettingsActivity, 4), 0)
+            })
+            list.addView(row)
+        }
+        netDiskBox.addView(list)
     }
 
     private fun addRuleBlock() {
@@ -422,12 +423,12 @@ class MobileSettingsActivity : AppCompatActivity() {
         }
         // 两个清单先取一次，111 个站点别逐行读 prefs
         val removedIds = MySitesStore.removed(this).toSet()
-        val collectedIds = MySitesStore.collected(this).map { MySitesStore.normApi(it.api) }.toSet()
+        val collectedIds = MySitesStore.collected(this).map { MySitesStore.siteId(it) }.toSet()
         sites.forEach { s ->
             val inDefault = if (MySitesStore.isBuiltin(s.api)) {
                 MySitesStore.normApi(s.api) !in removedIds
             } else {
-                MySitesStore.normApi(s.api) in collectedIds
+                MySitesStore.siteId(s) in collectedIds
             }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL

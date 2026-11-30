@@ -58,6 +58,8 @@ class DetailActivity : AppCompatActivity() {
     /** detail 回来后的完整数据（线路在这儿） */
     private var full: Vod? = null
     private var lineIdx = 0
+    /** meta 行的兜底文案（「本片」「规则站」这类），豆瓣回调刷新时不能丢 */
+    private var metaOrigin = ""
     /** 按集名合并的观看状态：集名 -> 时间戳 */
     private var watchedEps: Map<String, Long> = emptyMap()
     private var lastEp = ""
@@ -70,9 +72,22 @@ class DetailActivity : AppCompatActivity() {
     private val doubanListener: () -> Unit = {
         val v = full ?: vod
         if (v != null) {
-            meta.text = metaOf(v)
+            renderMeta(v)
             if (v.pic.isBlank()) loadArt(v)
+            fillDesc(v)
         }
+    }
+
+    /** 年份/类型/备注/豆瓣分一条都凑不出来时整行收起，不要留一条空白或「本片」 */
+    private fun renderMeta(v: Vod) {
+        val t = metaOf(v).ifBlank { metaOrigin }
+        meta.text = t
+        meta.visibility = if (t.isBlank()) View.GONE else View.VISIBLE
+    }
+
+    /** 站点没给简介时用豆瓣的；两边都没有才写「暂无简介」 */
+    private fun fillDesc(v: Vod) {
+        desc.text = cleanHtml(v.descBest(vod)).ifBlank { "暂无简介" }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -103,13 +118,16 @@ class DetailActivity : AppCompatActivity() {
 
         val v = p.vod
         title.text = v.name
-        desc.text = v.descr.ifBlank { "暂无简介" }
-        meta.text = metaOf(v)
+        fillDesc(v)
+        renderMeta(v)
         renderTags(v.type)
         loadArt(v)
         DoubanStore.init(this)
         DoubanStore.addListener(doubanListener)
         DoubanStore.warm(listOf(v))
+        // 列表页批量补分可能没轮到这部，详情页强推一次（内部有 5 分钟节流）；
+        // 简介也一起要：站点那半截介绍不如豆瓣完整，豆瓣的存了缓存也不会重复请求
+        DoubanStore.force(v, intro = true)
 
         epAdapter = EpAdapter()
         epGrid.layoutManager = GridLayoutManager(this, 10)
@@ -143,7 +161,7 @@ class DetailActivity : AppCompatActivity() {
 
         // 列表里带的线路先铺上，detail 回来再刷新
         if (v.hasPlay) {
-            applyDetail(v, "本片")
+            applyDetail(v, site?.name.orEmpty())
             playBtn.requestFocus()
         } else {
             status.text = "正在获取线路…"
@@ -155,6 +173,8 @@ class DetailActivity : AppCompatActivity() {
     /** 从播放页返回时重读观看状态，刚看的那一集要变成「上次看到」 */
     override fun onResume() {
         super.onResume()
+        // 起播时写下的「正在播放…」是给跳转前那一下看的，回到详情页就该消失
+        if (status.text.startsWith("正在播放")) status.text = ""
         refreshWatched()
         if (playedInThisVisit) {
             syncHistoryEp()
@@ -266,7 +286,7 @@ class DetailActivity : AppCompatActivity() {
                 null
             }
             if (d != null && d.hasPlay) {
-                applyDetail(d, "本片")
+                applyDetail(d, s.name)
                 playBtn.requestFocus()
                 return@launch
             }
@@ -322,15 +342,17 @@ class DetailActivity : AppCompatActivity() {
      * 点进去拿不到地址，列表里直接不显示。
      */
     private fun visibleLines(v: Vod): List<PlayLine> {
+        // 插件塞的弹幕搜索入口先剔掉，它不是片源
+        val real = v.lines.realLines()
         val s = site
         val bracketOnly = s?.name?.contains("流映") == true ||
             s?.key?.contains("kanju", true) == true ||
             s?.api?.contains("KanJu", true) == true
-        if (!bracketOnly) return v.lines
+        if (!bracketOnly) return real
         // 只有在确实拿到带方括号的线路时才丢掉无标记的；
         // 这片子一条带括号的都没有时全丢会让详情页直接没线路可点
-        val bracketed = v.lines.filter { it.flag.contains('[') && it.flag.contains(']') }
-        return bracketed.ifEmpty { v.lines }
+        val bracketed = real.filter { it.flag.contains('[') && it.flag.contains(']') }
+        return bracketed.ifEmpty { real }
     }
 
     private fun applyDetail(v: Vod, origin: String) {
@@ -343,10 +365,10 @@ class DetailActivity : AppCompatActivity() {
             // 静默补丁：升级前的历史缺分类名 / 老海报死链，点开一次就地修好
             VodMarkStore.patchHistory(this, s.key, v.id, v.type, v.pic)
         }
-        val clean = cleanHtml(v.descr)
-        if (clean.isNotBlank()) desc.text = clean
+        fillDesc(v)
         if (v.name.isNotBlank()) title.text = cleanHtml(v.name)
-        meta.text = metaOf(v).ifBlank { origin }
+        metaOrigin = origin
+        renderMeta(v)
         renderTags(cleanHtml(v.type))
         lineIdx = pickDefaultLine(shown)
         refreshWatched()
@@ -381,7 +403,7 @@ class DetailActivity : AppCompatActivity() {
     private fun defaultEpIdx(): Int {
         val v = full ?: return 0
         val line = v.lines.getOrNull(lineIdx) ?: return 0
-        val names = line.names
+        val names = EpNames.of(line)
         val hasHd = names.indexOfFirst { n ->
             val x = n.lowercase()
             x.contains("hd") || x.contains("1080")
@@ -471,17 +493,22 @@ class DetailActivity : AppCompatActivity() {
     private fun renderEpisodes() {
         val v = full ?: return
         val line = v.lines.getOrNull(lineIdx) ?: return
+        val names = EpNames.of(line)
         epAdapter.rows.clear()
-        line.urls.forEachIndexed { i, url ->
-            val name = line.names.getOrNull(i) ?: "第${i + 1}集"
+        names.forEachIndexed { i, name ->
             epAdapter.rows += EpRow(name, watched = watchedEps.containsKey(name), isLast = name == lastEp) {
                 playEpisode(i)
             }
         }
-        epTitle.text = if (lastEp.isNotBlank()) {
-            "选集　共 ${line.urls.size} 集 · 上次看到 $lastEp"
-        } else {
-            "选集　共 ${line.urls.size} 集"
+        epTitle.text = when {
+            !EpNames.isMovie(line) -> if (lastEp.isNotBlank()) {
+                "选集　共 ${names.size} 集 · 上次看到 $lastEp"
+            } else {
+                "选集　共 ${names.size} 集"
+            }
+            // 电影只有一条正片，标题写「正片」会和下面那个按钮重复，统一叫「选集」
+            names.size == 1 -> "选集"
+            else -> "线路　共 ${names.size} 条备用源"
         }
         epAdapter.notifyDataSetChanged()
     }
@@ -490,27 +517,30 @@ class DetailActivity : AppCompatActivity() {
         val v = full ?: vod ?: return
         val s = site ?: return
         val line = v.lines.getOrNull(lineIdx) ?: return
-        val url = line.urls.getOrNull(i) ?: return
-        val epName = line.names.getOrNull(i) ?: "第${i + 1}集"
+        val url = EpNames.urls(line).getOrNull(i) ?: return
+        val names = EpNames.of(line)
+        val epName = names.getOrNull(i) ?: EpNames.FEATURE
+        val movie = EpNames.isMovie(line)
         val progId = PlayProgress.makeId(s.key, v.id, line.flag, epName)
         // 真正起播后才记历史（解析失败的不算看过）
         launcher.play(
             owner = s,
             flag = line.flag,
             directUrl = url,
-            label = "${v.name} · $epName",
+            label = if (epName == EpNames.FEATURE) v.name else "${v.name} · $epName",
             progId = progId,
-            eps = line.urls,
-            epNames = line.names,
-            epIdx = i,
+            eps = if (movie) emptyList() else EpNames.urls(line),
+            epNames = if (movie) emptyList() else names,
+            epIdx = if (movie) -1 else i,
             progBase = PlayProgress.base(s.key, v.id, line.flag),
             nameBase = v.name,
         ) { ok ->
             if (ok) {
                 playedInThisVisit = true
                 PlayProgress.mark(this, progId)
+                val remark = if (epName == EpNames.FEATURE) line.flag else "$epName · ${line.flag}"
                 VodMarkStore.addHistory(this, VodMark(
-                    s.key, s.name, v, remarks = "$epName · ${line.flag}",
+                    s.key, s.name, v, remarks = remark,
                 ))
                 status.text = "正在播放…$epName"
             }

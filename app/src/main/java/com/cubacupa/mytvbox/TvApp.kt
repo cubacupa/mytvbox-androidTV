@@ -9,6 +9,7 @@ class TvApp : Application() {
         super.onCreate()
         SpiderEngine.bind(this)
         DoubanStore.init(this)
+        NetDiskResolver.bind(this)
         SpiderEngine.debugDir = File(cacheDir, "dbg")
         Trace.file = File(cacheDir, "dbg/play.log")
         // 手机端的浅色/深色偏好要在第一帧之前生效，否则启动会闪一下另一套配色。

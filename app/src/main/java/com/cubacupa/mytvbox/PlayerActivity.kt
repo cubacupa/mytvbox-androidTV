@@ -17,9 +17,12 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -51,6 +54,8 @@ class PlayerActivity : AppCompatActivity() {
     /** 每次重建播放器 ++，所有回调入口先比代次 */
     private var gen = 0
     private var resolveJob: Job? = null
+    /** 音轨提示每部片只说一次 */
+    private var audioWarned = false
 
     private var url = ""
     private var headers: Map<String, String> = emptyMap()
@@ -258,6 +263,33 @@ class PlayerActivity : AppCompatActivity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     /**
+     * 音轨体检：DTS / TrueHD 这类片子，盒子只会把码流原样透传给电视，
+     * 电视不带对应解码就是全程无声（画面正常）。网盘片换夸克 / UC 线路（转码版是 AAC）立刻有声，
+     * 所以看到这类音轨先说一句，省得以为是 App 坏了。
+     */
+    private fun checkAudio(p: ExoPlayer, tracks: Tracks) {
+        val fmts = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+            .flatMap { gr -> (0 until gr.length).map { gr.getTrackFormat(it) } }
+        if (fmts.isEmpty()) return
+        val sel = p.audioFormat ?: fmts.first()
+        Trace.i(TAG, "audio ${fmts.map { it.sampleMimeType }} sel=${sel.sampleMimeType}")
+        if (audioWarned || !isNetDiskStream()) return
+        val mime = sel.sampleMimeType.orEmpty()
+        val risky = mime == MimeTypes.AUDIO_DTS || mime == MimeTypes.AUDIO_DTS_HD ||
+            mime == MimeTypes.AUDIO_DTS_EXPRESS || mime == MimeTypes.AUDIO_TRUEHD
+        if (!risky) return
+        audioWarned = true
+        showHint("没声音的话，退出后换「夸克 / UC」线路再试", 4_500)
+    }
+
+    private fun isNetDiskStream(): Boolean {
+        val u = url.lowercase()
+        return u.contains("pcs.baidu.com") || u.contains("baidupcs.com") ||
+            u.contains("quark.cn") || u.contains("uc.cn") ||
+            u.contains("aliyundrive") || u.contains("alipan.com")
+    }
+
+    /**
      * singleTop：播放页已在栈顶时不再新建实例，复用它重新加载，
      * 避免连点两次 OK 出现两个 ExoPlayer 同时出声。
      */
@@ -297,6 +329,7 @@ class PlayerActivity : AppCompatActivity() {
         resolveJob?.cancel()
         seekedOnReady = false
         completedFired = 0L
+        audioWarned = false
         buildPlayer()
     }
 
@@ -319,6 +352,11 @@ class PlayerActivity : AppCompatActivity() {
                 if (videoSize.width > 0 && videoSize.height > 0) {
                     resView.text = "${videoSize.width}×${videoSize.height}"
                 }
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                if (g != gen) return
+                checkAudio(p, tracks)
             }
 
             override fun onPlaybackStateChanged(state: Int) {
@@ -344,11 +382,24 @@ class PlayerActivity : AppCompatActivity() {
             override fun onPlayerError(error: PlaybackException) {
                 if (g != gen) return
                 Trace.e(TAG, "play error: ${error.errorCodeName} ${error.message}")
+                // DTS 改走 dtshd 解码器是试出来的：解不出来就把 mime 换回去、按原来的直通重来一次
                 showHint("播放失败：${PlayerEngine.classify(error)}，换一条线路试试")
             }
         }
         listener = l
         p.addListener(l)
+        // 只用来确认到底有没有落到 OMX.amlogic.audio.decoder.dtshd 上
+        p.addAnalyticsListener(object : AnalyticsListener {
+            override fun onAudioDecoderInitialized(
+                eventTime: AnalyticsListener.EventTime,
+                decoderName: String,
+                initializedTimestampMs: Long,
+                initializationDurationMs: Long,
+            ) {
+                if (g != gen) return
+                Trace.i(TAG, "audio decoder=$decoderName init=${initializationDurationMs}ms")
+            }
+        })
         PlayerEngine.startFrom(p, PlayerEngine.item(net.url, title, kind), saved)
 
         titleView.text = title + epBadge()

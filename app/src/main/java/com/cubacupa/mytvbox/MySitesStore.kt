@@ -21,6 +21,40 @@ object MySitesStore {
 
     fun normApi(api: String): String = api.trim().lowercase(Locale.ROOT).trimEnd('/')
 
+    /**
+     * 站点身份键。
+     *
+     * 只看 api 会出事：同一个采集器（csp_PanWebShare 这类）下十几个站点 api 一模一样，
+     * 真正区分它们的是 ext 里的站点地址（至臻 / 木偶 / 多多 / 快映 / 虎斑 都是这种）。
+     * 所以 csp_ 开头的站点把 ext 里的站点地址也算进身份；其余站点仍然只认 api。
+     */
+    fun siteId(site: Site): String {
+        val base = normApi(site.api)
+        if (base.isBlank()) return ""
+        if (!base.startsWith("csp_")) return base
+        val k = extKey(site.ext)
+        return if (k.isBlank()) base else "$base#$k"
+    }
+
+    /** ext 里第一个站点地址的主机加端口，做稳定指纹（同一份配置反复加载不会变） */
+    private fun extKey(ext: String?): String {
+        val e = ext?.trim().orEmpty()
+        if (e.isBlank()) return ""
+        val first = URL_RE.find(e)?.value?.trimEnd('/').orEmpty()
+        if (first.isEmpty()) return e.lowercase(Locale.ROOT).take(60)
+        return runCatching {
+            val u = android.net.Uri.parse(first)
+            val host = u.host.orEmpty().lowercase(Locale.ROOT)
+            when {
+                host.isEmpty() -> first.lowercase(Locale.ROOT)
+                u.port > 0 -> "$host:${u.port}"
+                else -> host
+            }
+        }.getOrDefault(first.lowercase(Locale.ROOT))
+    }
+
+    private val URL_RE = Regex("""https?://[^\s"'<>\]]+""")
+
     fun isBuiltin(api: String): Boolean {
         val n = normApi(api)
         return n.isNotBlank() && n in BuiltinDefault.BUILTIN_APIS
@@ -90,32 +124,32 @@ object MySitesStore {
             .putString(KEY_LIST, arr.toString()).apply()
     }
 
-    /** 载入规则 / 导入站点时用：按 api 命中就原地换新，没有才追加，绝不删已有站 */
+    /** 载入规则 / 导入站点时用：按身份键命中就原地换新，没有才追加，绝不删已有站 */
     fun save(ctx: Context, site: Site) {
-        val id = normApi(site.api)
+        val id = siteId(site)
         if (id.isBlank()) return
-        val rest = collected(ctx).filterNot { normApi(it.api) == id }
+        val rest = collected(ctx).filterNot { siteId(it) == id }
         persist(ctx, rest + site)
     }
 
     /** 这个站点现在在不在 Default 里：内置站看移除清单，其它站看收集清单 */
-    fun inDefault(ctx: Context, api: String): Boolean {
-        val id = normApi(api)
+    fun inDefault(ctx: Context, site: Site): Boolean {
+        val id = siteId(site)
         if (id.isBlank()) return false
-        if (isBuiltin(api)) return id !in removed(ctx)
-        return collected(ctx).any { normApi(it.api) == id }
+        if (isBuiltin(site.api)) return normApi(site.api) !in removed(ctx)
+        return collected(ctx).any { siteId(it) == id }
     }
 
     /** 收进 Default：内置站从移除清单里恢复，其它站进收集清单 */
     fun addToDefault(ctx: Context, site: Site): String {
-        val id = normApi(site.api)
+        val id = siteId(site)
         if (id.isBlank()) return "这个站点没有 api 地址，收不了"
         if (isBuiltin(site.api)) {
-            persistRemoved(ctx, removed(ctx).filterNot { it == id })
+            persistRemoved(ctx, removed(ctx).filterNot { it == normApi(site.api) })
             return "已把「${site.name}」放回 Default"
         }
         if (site.type == 4) return "type=4 需要专门的解析引擎，暂时收不了"
-        if (collected(ctx).any { normApi(it.api) == id }) return "「${site.name}」已经在 Default 里了"
+        if (collected(ctx).any { siteId(it) == id }) return "「${site.name}」已经在 Default 里了"
         save(ctx, site)
         val total = BuiltinDefault.activeBuiltinCount(ctx) + collected(ctx).size
         return "已收进 Default「${site.name}」，现在共 $total 个站点"
@@ -123,15 +157,15 @@ object MySitesStore {
 
     /** 点播页的收藏操作：同一个入口两个方向 */
     fun toggle(ctx: Context, site: Site): String {
-        val id = normApi(site.api)
+        val id = siteId(site)
         if (id.isBlank()) return "这个站点没有 api 地址，不能收"
         // 安卓盒子能跑 spider 引擎，type=3（含 csp_/js: 形式）照常收；
         // 只有 type=4 需要另一套 js 引擎，我们这边还没有。
         if (site.type == 4) return "type=4 需要专门的解析引擎，暂时收不了"
         if (isBuiltin(site.api)) return "这是 Default 自带的内置站点，不用收"
-        val has = collected(ctx).any { normApi(it.api) == id }
+        val has = collected(ctx).any { siteId(it) == id }
         if (has) {
-            persist(ctx, collected(ctx).filterNot { normApi(it.api) == id })
+            persist(ctx, collected(ctx).filterNot { siteId(it) == id })
             return "已从 Default 移除「${site.name}」"
         }
         save(ctx, site)
@@ -141,19 +175,20 @@ object MySitesStore {
 
     /** 设置页删除：内置站写移除清单，收集站直接从清单删 */
     fun removeSite(ctx: Context, site: Site): String {
-        val id = normApi(site.api)
+        val id = siteId(site)
         if (id.isBlank()) return "这个站点没有 api 地址，删不了"
+        val mapi = normApi(site.api)
         if (isBuiltin(site.api)) {
             val removed = removed(ctx).toMutableList()
-            if (id !in removed) removed += id
+            if (mapi !in removed) removed += mapi
             persistRemoved(ctx, removed)
             return "已移除内置站点「${site.name}」，可在设置页恢复"
         }
         val all = collected(ctx)
-        if (all.none { normApi(it.api) == id }) {
+        if (all.none { siteId(it) == id }) {
             return "这条站点不在你收集的 Default 清单里，不能删"
         }
-        persist(ctx, all.filterNot { normApi(it.api) == id })
+        persist(ctx, all.filterNot { siteId(it) == id })
         return "已从 Default 删除「${site.name}」"
     }
 

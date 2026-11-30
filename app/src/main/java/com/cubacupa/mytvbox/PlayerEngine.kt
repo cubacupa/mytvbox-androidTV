@@ -144,7 +144,7 @@ object PlayerEngine {
             } catch (e: Throwable) {
                 null
             }
-            if (!sniffed.isNullOrBlank()) return sniffed to emptyMap()
+            if (sniffed != null) return sniffed.url to (headers + sniffed.headers)
         }
         return net.url to headers
     }

@@ -346,7 +346,7 @@ class MainActivity : AppCompatActivity() {
     /** 影响可用站点集合的东西：点播源地址 + 规则站 + Default 的收藏/移除清单 */
     private fun siteSig(): String {
         val kz = KazumiStore.list(this).map { it.key }.sorted().joinToString(",")
-        val my = MySitesStore.collected(this).map { MySitesStore.normApi(it.api) }.sorted().joinToString(",")
+        val my = MySitesStore.collected(this).map { MySitesStore.siteId(it) }.sorted().joinToString(",")
         val rm = MySitesStore.removed(this).sorted().joinToString(",")
         return ConfigRepository.getConfigUrl(this) + "|" + kz + "|" + my + "|" + rm
     }

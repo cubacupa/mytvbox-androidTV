@@ -28,13 +28,16 @@ import kotlinx.coroutines.withTimeoutOrNull
 // 继承 AppCompatActivity 会在 onCreate 抛「需要 AppCompat 主题」直接崩掉。
 class SniffActivity : android.app.Activity() {
 
+    /** 抓取结果：地址 + 从 WebView 带出的鉴权头（网盘在线播放必需） */
+    data class Result(val url: String, val headers: Map<String, String>)
+
     companion object {
-        private var pending: CompletableDeferred<String?>? = null
+        private var pending: CompletableDeferred<Result?>? = null
 
         /** 返回真实播放地址；失败返回 null */
-        suspend fun sniff(ctx: Context, pageUrl: String, headers: Map<String, String> = emptyMap()): String? {
+        suspend fun sniff(ctx: Context, pageUrl: String, headers: Map<String, String> = emptyMap()): Result? {
             if (pending != null) return null
-            val d = CompletableDeferred<String?>()
+            val d = CompletableDeferred<Result?>()
             pending = d
             val i = Intent(ctx, SniffActivity::class.java).apply {
                 putExtra("url", pageUrl)
@@ -45,7 +48,7 @@ class SniffActivity : android.app.Activity() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             ctx.startActivity(i)
-            val r = withTimeoutOrNull(25_000) { d.await() }
+            val r = withTimeoutOrNull(70_000) { d.await() }
             pending = null
             return r
         }
@@ -53,8 +56,16 @@ class SniffActivity : android.app.Activity() {
         private fun isMedia(u: String): Boolean {
             val s = u.lowercase()
             if (s.startsWith("data:") || s.startsWith("blob:")) return false
-            return s.contains(".m3u8") || s.contains(".mp4") || s.contains(".flv") ||
-                s.contains(".ts?") || s.endsWith(".ts") || s.contains("m3u8?")
+            val host = try { java.net.URI(s).host.orEmpty() } catch (_: Throwable) { "" }
+            // 埋点上报域名（夸克 track.lc.quark.cn/collect 的 title 参数里带 .mp4，曾误判）
+            if (host.contains("track.") || host.contains("collect") || host.contains("log.") ||
+                host.contains("stat") || host.contains("beacon") || host.contains("analytics") ||
+                host.contains("report") || host.contains("metric") || host.contains("monitor")) return false
+            // 只看 path 的扩展名，不匹配 query —— query 里的 .mp4 多为文件名/统计参数
+            val path = try { java.net.URI(s).path.orEmpty() } catch (_: Throwable) { s }
+            return path.endsWith(".m3u8") || path.endsWith(".mp4") || path.endsWith(".flv") ||
+                path.endsWith(".ts") || path.endsWith(".mkv") || path.contains("m3u8") ||
+                path.endsWith("/video") || path.endsWith("/play")
         }
     }
 
@@ -69,7 +80,7 @@ class SniffActivity : android.app.Activity() {
         val hv = intent.getStringArrayExtra("hv")
         val headers = HashMap<String, String>()
         if (hk != null && hv != null) for (i in hk.indices) if (i < hv.size) headers[hk[i]] = hv[i]
-        if (pageUrl.isBlank()) { finishWith(null); return }
+        if (pageUrl.isBlank()) { finishWith(null, ""); return }
 
         // 极简遮罩：黑底 + 一行提示，WebView 铺满但在底层
         val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
@@ -86,7 +97,8 @@ class SniffActivity : android.app.Activity() {
             webViewClient = object : WebViewClient() {
                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                     val u = request?.url?.toString() ?: return null
-                    if (isMedia(u)) finishWith(u)
+                    Trace.i("sniff", "req $u")
+                    if (isMedia(u)) finishWith(u, pageUrl)
                     return null
                 }
 
@@ -109,8 +121,12 @@ class SniffActivity : android.app.Activity() {
                         })()""",
                     ) { value ->
                         val u = value?.trim('"')?.replace("\\/", "/").orEmpty()
-                        if (u.startsWith("http") && isMedia(u)) finishWith(u)
+                        Trace.i("sniff", "js $u")
+                        if (u.startsWith("http") && isMedia(u)) finishWith(u, pageUrl)
                     }
+                }
+                override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
+                    Trace.i("sniff", "err ${request?.url} ${error?.errorCode} ${error?.description}")
                 }
             }
             loadUrl(pageUrl, headers)
@@ -118,7 +134,7 @@ class SniffActivity : android.app.Activity() {
         root.addView(webView)
         root.addView(
             TextView(this).apply {
-                text = "正在解析播放地址…"
+                text = "请在页面里点开文件，开始播放后自动接管"
                 setTextColor(Color.WHITE)
                 textSize = 18f
                 layoutParams = FrameLayout.LayoutParams(
@@ -129,21 +145,38 @@ class SniffActivity : android.app.Activity() {
         setContentView(root)
         web = webView
 
-        // 兜底：25 秒还没抓到就退出
+        // 兜底：65 秒还没抓到就退出（网盘分享页要手动点文件夹、加载慢，给足时间）
         MainScope().launch {
-            kotlinx.coroutines.delay(26_000)
-            if (!done) finishWith(null)
+            kotlinx.coroutines.delay(66_000)
+            if (!done) finishWith(null, pageUrl)
         }
     }
 
-    private fun finishWith(url: String?) {
+    /** 把媒体所在域的 cookie + 页面 Referer 带回给外部播放器，网盘在线播放的鉴权就靠这两个头 */
+    private fun authHeaders(mediaUrl: String, pageUrl: String): Map<String, String> {
+        val h = HashMap<String, String>()
+        try {
+            val host = java.net.URI(mediaUrl).host.orEmpty()
+            if (host.isNotBlank()) {
+                val cookie = android.webkit.CookieManager.getInstance().getCookie(mediaUrl).orEmpty()
+                if (cookie.isNotBlank()) h["Cookie"] = cookie
+            }
+        } catch (_: Throwable) {
+        }
+        if (pageUrl.startsWith("http")) h["Referer"] = pageUrl
+        return h
+    }
+
+    private fun finishWith(url: String?, pageUrl: String) {
         // shouldInterceptRequest 跑在 WebView 工作线程，WebView 方法和 finish()
         // 必须在主线程调用，否则抛 "A WebView method was called on thread 'ThreadPoolForeg'" 直接崩。
         // 同时这个入口会被拦截线程 / JS 回调 / 超时协程并发命中，用 AtomicBoolean 只放行一次。
         if (!doneGuard.compareAndSet(false, true)) return
         runOnUiThread {
             done = true
-            pending?.complete(url)
+            val result = if (url.isNullOrBlank()) null else Result(url, authHeaders(url, pageUrl))
+            if (url != null) Trace.i("sniff", "HIT $url headers=${result?.headers}")
+            pending?.complete(result)
             web?.stopLoading()
             finish()
         }
