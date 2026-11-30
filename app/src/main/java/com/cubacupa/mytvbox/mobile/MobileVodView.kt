@@ -310,14 +310,17 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                 layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP)
             }
             val chips = mutableListOf<TextView>()
-            g.options.forEach { op ->
-                val selected = filterValues[g.key].orEmpty() == op.value
+            val chosen = filterValues[g.key]
+            g.options.forEachIndexed { idx, op ->
+                // 没选过时选中第一个（一般就是「全部」）；它的值可能是分类 id 而非空串
+                val selected = if (chosen == null) idx == 0 else chosen == op.value
                 val chip = MUi.chip(ctx, op.name.ifBlank { "全部" }, selected) { view ->
-                    chips.forEach { it.isSelected = false }
-                    view.isSelected = true
+                    chips.forEach { MUi.chipState(it, false) }
+                    (view as? TextView)?.let { MUi.chipState(it, true) }
                     if (op.value.isBlank()) filterValues.remove(g.key)
                     else filterValues[g.key] = op.value
                     updateFilterBtn()
+                    dismissSheet()
                     currentCat?.let { loadCategory(it) }
                 }
                 chips += chip

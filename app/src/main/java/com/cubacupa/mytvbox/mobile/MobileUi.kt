@@ -42,19 +42,26 @@ internal object MUi {
             if (stroke != 0) setStroke(strokePx, stroke)
         }
 
-    /** 可点击的胶囊 chip */
-    fun chip(
-        ctx: Context, label: String, selected: Boolean = false,
-        onClick: ((View) -> Unit)? = null,
-    ): TextView = text(ctx, label, 13f, if (selected) R.color.m_accent else R.color.m_text_2).apply {
-        gravity = Gravity.CENTER
-        setPadding(dp(ctx, 16), 0, dp(ctx, 16), 0)
-        background = round(
+    /** 刷新 chip 的选中外观。isSelected 本身不会改变静态 drawable，必须显式重设 */
+    fun chipState(chip: TextView, selected: Boolean) {
+        val ctx = chip.context
+        chip.setTextColor(color(ctx, if (selected) R.color.m_accent else R.color.m_text_2))
+        chip.background = round(
             ctx,
             if (selected) color(ctx, R.color.m_accent_soft) else color(ctx, R.color.m_surface),
             radiusDp = 18,
             stroke = color(ctx, if (selected) R.color.m_accent else R.color.m_line),
         )
+    }
+
+    /** 可点击的胶囊 chip */
+    fun chip(
+        ctx: Context, label: String, selected: Boolean = false,
+        onClick: ((View) -> Unit)? = null,
+    ): TextView = text(ctx, label, 13f).apply {
+        gravity = Gravity.CENTER
+        setPadding(dp(ctx, 16), 0, dp(ctx, 16), 0)
+        chipState(this, selected)
         isClickable = true
         isFocusable = true
         minHeight = dp(ctx, 36)
