@@ -77,6 +77,7 @@ class PlayLauncher(
                 var page = directUrl
                 var parse = ""
                 var extra: Map<String, String> = emptyMap()
+                var pluginMsg = ""
                 if (clazz != null) {
                     try {
                         val pr = withTimeoutOrNull(15_000) { SpiderEngine.play(clazz, flag, directUrl, owner.ext) }
@@ -84,12 +85,27 @@ class PlayLauncher(
                             if (pr.url.isNotBlank()) page = pr.url
                             parse = pr.parse
                             extra = pr.headers
+                            pluginMsg = pr.msg
                         }
                     } catch (e: Throwable) {
                         Trace.e("play", "playerContent 失败: ${e.message}")
                     }
                 }
 
+                // 部分插件站（爱新/花卷系）把网盘分享封成 base64 JSON 当线路地址，
+                // 又要求插件自己配置网盘 Cookie 才肯解。这里直接拆出里面的分享 id，
+                // 转成标准分享链走 App 自己的网盘解析（用已登录的 WebView cookie）。
+                val unwrapped = unwrapNetDisk(page)
+                if (unwrapped != null) {
+                    Trace.i("play", "解开网盘封装: ${page.take(40)}… -> $unwrapped")
+                    page = unwrapped
+                } else if (pluginMsg.isNotBlank() && page.length > 4 && !page.startsWith("http")) {
+                    // 插件明确拒绝（如「还没有配置 Cookie」），别把 base64 当 URL 送进 WebView 弹错误网页
+                    onStatus("这条线路需要插件配置网盘登录，换一条线路或来源")
+                    Toast.makeText(activity, "这条线路暂时无法解析，换一条线路或来源", Toast.LENGTH_LONG).show()
+                    Trace.i("play", "插件拒绝: $pluginMsg")
+                    return@launch
+                }
                 val net = NetUrl.parse(page)
                 var headers = net.headers + extra
                 var finalUrl = net.url
@@ -226,6 +242,46 @@ class PlayLauncher(
         } ?: StreamProbe.Check("TIMEOUT", "timeout")
 
     companion object {
+        /**
+         * 爱新/花卷系插件把网盘分享封成 base64 JSON 当线路地址：
+         *   {"a":"quark", "b":"{\"c\":\"54611796d383\", ...}", "c":"original"}
+         * 并且要求插件自己配置的网盘 Cookie 才肯解码（playerContent 返回空 list + msg）。
+         * App 有自己的登录态，这里直接拆出分享 id 拼成标准分享链，交给 NetDiskResolver。
+         * 不是这种封装（普通 URL / 其它格式）返回 null，走原来的流程。
+         */
+        private fun unwrapNetDisk(raw: String): String? {
+            if (!raw.startsWith("eyJ")) return null // base64 的 '{"'
+            val decoded = try {
+                val pad = "=".repeat((4 - raw.length % 4) % 4)
+                String(android.util.Base64.decode(raw + pad, android.util.Base64.DEFAULT), Charsets.UTF_8)
+            } catch (e: Throwable) {
+                return null
+            }
+            if (!decoded.trimStart().startsWith("{")) return null
+            val o = try { org.json.JSONObject(decoded) } catch (e: Throwable) { return null }
+            val disk = o.optString("a").lowercase()
+            if (disk.isBlank()) return null
+            val inner = try { org.json.JSONObject(o.optString("b")) } catch (e: Throwable) { return null }
+            return when (disk) {
+                "quark" -> {
+                    val id = inner.optString("c")
+                    if (id.length in 8..16) "https://pan.quark.cn/s/$id" else null
+                }
+                "uc" -> {
+                    val id = inner.optString("c")
+                    if (id.length in 8..24) "https://drive.uc.cn/s/$id" else null
+                }
+                "baidu" -> {
+                    // e 是 surl（去掉前缀 1），f 是提取码
+                    val surl = inner.optString("e")
+                    val pwd = inner.optString("f")
+                    if (surl.isNotBlank() && pwd.isNotBlank())
+                        "https://pan.baidu.com/s/1$surl?pwd=$pwd" else null
+                }
+                else -> null
+            }
+        }
+
         private val STREAM_KINDS = setOf("HLS", "MP4", "TS")
         private val NET_DISK = Regex(
             "pan\\.baidu\\.com|pan\\.quark\\.cn|drive\\.uc\\.cn|www\\.aliyundrive\\.com|www\\.alipan\\.com",

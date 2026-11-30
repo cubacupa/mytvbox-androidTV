@@ -501,6 +501,7 @@ object SpiderEngine {
         val parse: String = "",
         val flag: String = "",
         val headers: Map<String, String> = emptyMap(),
+        val msg: String = "",
     )
 
     private fun parsePlay(json: String): PlayResult {
@@ -512,6 +513,7 @@ object SpiderEngine {
                 parse = o.optString("parse"),
                 flag = o.optString("flag"),
                 headers = parseHeader(o.optString("header")),
+                msg = o.optString("msg"),
             )
         } catch (e: Throwable) {
             Log.w(TAG, "parsePlay 失败: ${e.rootMessage()}")

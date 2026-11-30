@@ -25,6 +25,7 @@ import com.cubacupa.mytvbox.PlayLauncher
 import com.cubacupa.mytvbox.PlayProgress
 import com.cubacupa.mytvbox.R
 import com.cubacupa.mytvbox.Site
+import com.cubacupa.mytvbox.SpiderEngine
 import com.cubacupa.mytvbox.TvConfig
 import com.cubacupa.mytvbox.Trace
 import com.cubacupa.mytvbox.realLines
@@ -34,6 +35,7 @@ import com.cubacupa.mytvbox.VodMark
 import com.cubacupa.mytvbox.VodMarkStore
 import com.cubacupa.mytvbox.descBest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** 手机详情页：海报头图 + 信息 + 播放/收藏 + 线路 + 选集，整页可滚动 */
 class MobileDetailActivity : AppCompatActivity() {
@@ -282,9 +284,79 @@ class MobileDetailActivity : AppCompatActivity() {
             val raw = d ?: v
             // 插件塞的弹幕搜索入口不是片源，线路和集数都按剔完的算
             val result = raw.copy(lines = raw.lines.realLines().preferDisks())
+            // 当前站没线路（豆瓣聚合站的 msearch 占位就返回空）：跟电视端一样全站搜同名资源
+            if (result.lines.isEmpty()) {
+                val cfgLocal = cfg
+                if (cfgLocal != null) {
+                    status.text = "当前站点没有播放源，正在其它站点搜索…"
+                    val hits = try {
+                        withTimeoutOrNull(40_000) { SpiderEngine.searchAll(cfgLocal, v.name, s.key) }
+                    } catch (e: Throwable) {
+                        Trace.i("detail", "搜源失败 ${e.message}")
+                        null
+                    } ?: emptyList()
+                    Trace.i("detail", "搜源命中 ${hits.size} ${hits.map { it.site.key }}")
+                    if (hits.isNotEmpty()) {
+                        showSources(hits)
+                        return@launch
+                    }
+                    status.text = "没找到可用的播放源，返回换个站点试试"
+                }
+            }
             full = result
             VodMarkStore.patchHistory(this@MobileDetailActivity, s.key, v.id, result.type, result.pic)
             lineIdx = defaultLine(result)
+            applyVod(result)
+            renderLines(result)
+            refreshWatched()
+            renderEps()
+            status.text = ""
+            expandNetDisk(result)
+        }
+    }
+
+    /** 当前站没线路时把全站搜到的同名片铺成来源列表，点一条再取那站的线路 */
+    private fun showSources(hits: List<SpiderEngine.SourceHit>) {
+        epTitle.text = "选择来源"
+        status.text = "找到 ${hits.size} 个可用来源"
+        epBox.removeAllViews()
+        hits.forEach { hit ->
+            val remark = hit.vod.remark.take(14)
+            val label = if (remark.isBlank()) hit.site.name else "${hit.site.name} · $remark"
+            epBox.addView(MUi.text(this, label, 13f, R.color.m_text).apply {
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.dp(this@MobileDetailActivity, 44)).apply {
+                    bottomMargin = MUi.dp(this@MobileDetailActivity, 4)
+                }
+                background = MUi.round(this@MobileDetailActivity,
+                    MUi.color(this@MobileDetailActivity, R.color.m_surface), 8,
+                    MUi.color(this@MobileDetailActivity, R.color.m_line))
+                isClickable = true
+                setOnClickListener { loadFrom(hit) }
+            })
+        }
+    }
+
+    private fun loadFrom(hit: SpiderEngine.SourceHit) {
+        status.text = "正在加载${hit.site.name}…"
+        lifecycleScope.launch {
+            val d = try {
+                hit.site.spiderClass?.let { withTimeoutOrNull(15_000) {
+                    SpiderEngine.detail(it, hit.vod.id, hit.site.ext)
+                } }
+            } catch (e: Throwable) {
+                null
+            }
+            if (d == null || !d.hasPlay) {
+                status.text = "${hit.site.name} 也拿不到播放源，换一个"
+                return@launch
+            }
+            site = hit.site
+            vod = hit.vod
+            val result = d.copy(lines = d.lines.realLines().preferDisks())
+            full = result
+            lineIdx = 0
+            VodMarkStore.patchHistory(this@MobileDetailActivity, hit.site.key, hit.vod.id, result.type, result.pic)
             applyVod(result)
             renderLines(result)
             refreshWatched()
