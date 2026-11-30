@@ -44,7 +44,9 @@ object SpiderEngine {
         val d = debugDir ?: return
         try {
             d.mkdirs()
-            File(d, "$name.json").writeText(json)
+            // 详情 id 常常是 /index.php/vod/detail/id/1827.html 这种带斜杠的，直接拼会写失败
+            val safe = name.replace(Regex("[^A-Za-z0-9_.-]"), "_").takeLast(80)
+            File(d, "$safe.json").writeText(json)
         } catch (_: Throwable) {
         }
     }
@@ -325,6 +327,12 @@ object SpiderEngine {
         val page: Int = 1,
         val pageCount: Int = 1,
         val total: Int = 0,
+        /**
+         * 插件没给 pagecount/total，只有一页 list（网盘分享站这类签名固定的爬虫都是）。
+         * 这种站点每页固定几十条，页码靠 /page/N.html 一直排到翻空为止，
+         * 所以「第 1 页」不代表就这么多，别拿 pageCount=1 把翻页掐死。
+         */
+        val openEnded: Boolean = false,
         /** 站点自己的失败文案，如「KanJu分类加载失败」 */
         val msg: String = "",
     )
@@ -382,11 +390,13 @@ object SpiderEngine {
         if (json.isBlank()) return CategoryPage()
         return try {
             val o = JSONObject(json)
+            val videos = parseVodArray(o.optJSONArray("list"))
             CategoryPage(
-                videos = parseVodArray(o.optJSONArray("list")),
+                videos = videos,
                 page = o.optInt("page", 1).coerceAtLeast(1),
                 pageCount = o.optInt("pagecount", 1).coerceAtLeast(1),
                 total = o.optInt("total", 0),
+                openEnded = videos.isNotEmpty() && !o.has("pagecount") && !o.has("total"),
                 msg = o.optString("msg"),
             )
         } catch (e: Throwable) {
@@ -470,7 +480,18 @@ object SpiderEngine {
             }
             if (urls.isEmpty()) continue
             val name = flags.getOrNull(gi)?.takeIf { it.isNotBlank() } ?: "线路${out.size + 1}"
-            out += PlayLine(name, urls, names)
+            val line = PlayLine(name, urls, names)
+            // 插件挂的弹幕站入口不是片源，解析出来就丢掉，别让它进到线路列表
+            if (line.isFakeLine()) {
+                // 名字里常夹着不可见字符，日志里转义出来才能看出它到底写的什么
+                val shown = name.map {
+                    if (it.code < 0x20 || it.code == 0x200b || it.code == 0xfeff) "\\u%04x".format(it.code)
+                    else it.toString()
+                }.joinToString("")
+                Trace.i("spider", "丢弃假线路「$shown」urls=${urls.size}")
+                continue
+            }
+            out += line
         }
         return out
     }

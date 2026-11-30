@@ -63,6 +63,9 @@ class MainActivity : AppCompatActivity() {
     private var curPage = 1
     private var pageCount = 1
     private var catTotal = 0
+    /** 插件不给总页数（网盘分享站），只能翻到空页才停 */
+    private var catOpenEnded = false
+    private var catExhausted = false
     private var loadingPage = false
     private var catJob: Job? = null
     /** 站点加载 / 分类请求序号：++ 后只认最新的，旧请求回来直接丢 */
@@ -110,6 +113,8 @@ class MainActivity : AppCompatActivity() {
         filterBtn.setTextColor(ContextCompat.getColor(this, R.color.text_faint))
         curPage = 1
         pageCount = 1
+        catOpenEnded = false
+        catExhausted = false
         catJob?.cancel()
         loadConfig()
     }
@@ -316,6 +321,8 @@ class MainActivity : AppCompatActivity() {
             filterBtn.setTextColor(ContextCompat.getColor(this, R.color.text_faint))
             curPage = 1
             pageCount = 1
+            catOpenEnded = false
+            catExhausted = false
             catJob?.cancel()
             getSharedPreferences("tvbox_cfg", MODE_PRIVATE).edit()
                 .putString("site_key", s.key).apply()
@@ -511,6 +518,8 @@ class MainActivity : AppCompatActivity() {
                 setItems(r.videos)
                 curPage = 1
                 pageCount = 1
+                catOpenEnded = false
+                catExhausted = false
                 // 首页推荐位不是真分类：没翻页没筛选。只要站点给了分类就直接进第一个可见分类
                 // （站点常把「电影」这种空容器放在第一个，点进去 0 条）
                 if (firstCat != null) {
@@ -551,6 +560,8 @@ class MainActivity : AppCompatActivity() {
                 val firstCat = renderCategories(r.categories)
                 curPage = 1
                 pageCount = 1
+                catOpenEnded = false
+                catExhausted = false
                 catTotal = 0
                 if (firstCat != null) {
                     (categoryRow.getChildAt(0) as? TextView)?.let { selectCategory(it, firstCat) }
@@ -583,6 +594,8 @@ class MainActivity : AppCompatActivity() {
                 val firstCat = renderCategories(r.categories)
                 curPage = 1
                 pageCount = 1
+                catOpenEnded = false
+                catExhausted = false
                 catTotal = 0
                 if (firstCat != null) {
                     (categoryRow.getChildAt(0) as? TextView)?.let { selectCategory(it, firstCat) }
@@ -834,6 +847,8 @@ class MainActivity : AppCompatActivity() {
         loadingPage = true
         curPage = 1
         pageCount = 1
+        catOpenEnded = false
+        catExhausted = false
         catTotal = 0
         status.text = "【${site.name}】${c.name} 加载中…"
         catJob?.cancel()
@@ -863,6 +878,7 @@ class MainActivity : AppCompatActivity() {
                 curPage = res.page.coerceAtLeast(1)
                 pageCount = res.pageCount.coerceAtLeast(curPage)
                 catTotal = res.total
+                catOpenEnded = res.openEnded
                 val sig = sigOf(res.videos)
                 val same = sig.isNotBlank() && sig == prevSig
                 lastSig = sig
@@ -870,10 +886,11 @@ class MainActivity : AppCompatActivity() {
                     same -> "这个站的分类接口没真筛：换了分类，返回的还是同一批影片"
                     catTotal > 0 -> "【${site.name} / ${c.name}】共 $catTotal 部 · 第 $curPage/$pageCount 页"
                     res.msg.isNotBlank() -> "【${site.name} / ${c.name}】${res.msg}"
+                    catOpenEnded -> "【${site.name} / ${c.name}】已加载 ${res.videos.size} 部 · 继续下滑"
                     else -> "【${site.name} / ${c.name}】${res.videos.size} 部"
                 }
                 grid.post {
-                    if (curPage < pageCount && !grid.canScrollVertically(1)) maybeLoadMore()
+                    if (hasMorePages() && !grid.canScrollVertically(1)) maybeLoadMore()
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -887,10 +904,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 还有没有下一页：插件给了页数就照页数，没给就只能翻到空页为止 */
+    private fun hasMorePages(): Boolean = !catExhausted && (catOpenEnded || curPage < pageCount)
+
     /** 翻页：追加不重置焦点；空页把 pageCount 压住，别无限重试 */
     private fun loadMore(cat: Category) {
         val site = currentSite ?: return
-        if (loadingPage || curPage >= pageCount) return
+        if (loadingPage || !hasMorePages()) return
         val seq = ++fetchSeq
         val page = curPage + 1
         loadingPage = true
@@ -907,23 +927,33 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (seq != fetchSeq) return@launch
                 if (res.videos.isEmpty()) {
+                    catExhausted = true
                     pageCount = page   // 网页列表翻到底：压住，不再请求
-                } else {
-                    rawItems = rawItems + res.videos
-                    if (VodSort.mode(this@MainActivity) == VodSort.RATING ||
-                        VodSort.asc(this@MainActivity)
-                    ) {
-                        // 排序模式下整批重排，只排新一页会把顺序搅乱（不滚回顶部）
-                        adapter.submit(VodSort.apply(this@MainActivity, rawItems))
-                    } else {
-                        adapter.append(res.videos)
-                    }
-                    DoubanStore.warm(res.videos)
-                    curPage = page
-                    if (res.pageCount > 0) pageCount = maxOf(res.pageCount, curPage)
-                    if (res.total > 0) catTotal = res.total
+                    status.text = "【${site.name} / ${cat.name}】已加载 ${rawItems.size} 部 · 没有更多了"
+                    return@launch
                 }
-                status.text = "【${site.name} / ${cat.name}】共 ${if (catTotal > 0) catTotal.toString() else ""} · 第 $curPage/$pageCount 页"
+                rawItems = rawItems + res.videos
+                if (VodSort.mode(this@MainActivity) == VodSort.RATING ||
+                    VodSort.asc(this@MainActivity)
+                ) {
+                    // 排序模式下整批重排，只排新一页会把顺序搅乱（不滚回顶部）
+                    adapter.submit(VodSort.apply(this@MainActivity, rawItems))
+                } else {
+                    adapter.append(res.videos)
+                }
+                DoubanStore.warm(res.videos)
+                curPage = page
+                if (res.openEnded) catOpenEnded = true
+                else pageCount = maxOf(res.pageCount, curPage)
+                if (res.total > 0) catTotal = res.total
+                status.text = when {
+                    catTotal > 0 ->
+                        "【${site.name} / ${cat.name}】共 $catTotal 部 · 第 $curPage/$pageCount 页"
+                    catOpenEnded ->
+                        "【${site.name} / ${cat.name}】已加载 ${rawItems.size} 部 · 第 $curPage 页"
+                    else ->
+                        "【${site.name} / ${cat.name}】已加载 ${rawItems.size} 部 · 第 $curPage/$pageCount 页"
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -937,7 +967,7 @@ class MainActivity : AppCompatActivity() {
     /** 焦点滑到倒数第二排附近就续拉下一页 */
     private fun maybeLoadMore() {
         val cat = currentCategory ?: return
-        if (loadingPage || curPage >= pageCount) return
+        if (loadingPage || !hasMorePages()) return
         val lm = grid.layoutManager as? GridLayoutManager ?: return
         if (adapter.itemCount == 0) return
         if (lm.findLastVisibleItemPosition() >= adapter.itemCount - 7) {

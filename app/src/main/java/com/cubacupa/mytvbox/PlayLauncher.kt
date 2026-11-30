@@ -94,6 +94,10 @@ class PlayLauncher(
                 var headers = net.headers + extra
                 var finalUrl = net.url
                 var kind = ""
+                // 网盘分集标记（#tvbox_fi=N）会被 URL 解析当 fragment 丢掉，这里补回去
+                val fiTag = Regex("#tvbox_fi=\\d+").find(directUrl)?.value
+                    ?: Regex("#tvbox_fi=\\d+").find(page)?.value
+                if (fiTag != null && !finalUrl.contains("#tvbox_fi=")) finalUrl += fiTag
                 Trace.i("play", "page=$finalUrl parse=$parse headers=$headers")
 
                 // 网盘分享链：WebView 嗅探抓不到（唤起原生 App / 鉴权 XHR），
@@ -111,7 +115,10 @@ class PlayLauncher(
                         Trace.i("play", "NETDISK OK $finalUrl")
                     } else {
                         val why = NetDiskResolver.lastError
-                        val tip = if (why.isBlank()) "网盘解析失败" else "网盘解析失败：$why"
+                        // 解析器能给整句（比如「分享已失效」）就直接用，别再套「网盘解析失败」前缀
+                        val tip = NetDiskResolver.lastTip.ifBlank {
+                            if (why.isBlank()) "网盘解析失败" else "网盘解析失败：$why"
+                        }
                         onStatus(tip)
                         Toast.makeText(activity, tip, Toast.LENGTH_LONG).show()
                         Trace.i("play", "NETDISK fail $finalUrl why=$why")

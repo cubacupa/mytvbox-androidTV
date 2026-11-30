@@ -125,10 +125,52 @@ data class PlayLine(
  * 名字命中的直接不显示；全是被剔掉的情况保留原样，免得详情页空掉。
  */
 fun List<PlayLine>.realLines(): List<PlayLine> {
-    val kept = filterNot { l ->
-        l.flag.contains("弹幕") || l.flag.contains("摸鱼")
-    }
+    val kept = filterNot { it.isFakeLine() }
     return kept.ifEmpty { this }
+}
+
+/**
+ * 线路顺序：主力网盘排最前。
+ *
+ * 采集站给的顺序没有准（同一条片子这次百度在第一个、下次就换成 UC），
+ * 夸克转码最稳、转存过的副本能直接复用，就固定在第一位；
+ * 其余线路保持站点原本的先后，用户切换时顺序不会跳来跳去。
+ */
+private const val PREFERRED_DISK = "夸克"
+
+fun List<PlayLine>.preferDisks(): List<PlayLine> {
+    if (size < 2) return this
+    val first = filter { it.flag.contains(PREFERRED_DISK) }
+    if (first.isEmpty() || first.size == size) return this
+    return first + filterNot { it.flag.contains(PREFERRED_DISK) }
+}
+
+/**
+ * 这条线路是不是插件挂的弹幕入口。
+ *
+ * 判断前先把名字里的空白、零宽字符、标点、emoji 全去掉再比对：
+ * 插件会在名字里插不可见字符（摸鱼​弹幕搜索）来绕过按名字过滤，
+ * 看着一模一样，`contains` 却匹配不上。
+ */
+fun PlayLine.isFakeLine(): Boolean {
+    val key = flag.filter { it.isLetterOrDigit() }.lowercase()
+    if (key.isNotEmpty()) {
+        // 按单字判：插件会把「摸鱼」「弹幕」拆开插零宽字符，整词匹配靠不住，
+        // 而「摸 / 弹 / 彈」这几个字不会出现在正常线路名里
+        if (key.contains("弹") || key.contains("彈") || key.contains("摸")) return true
+        if (key.contains("danmu") || key.contains("barrage")) return true
+        if (key.contains("搜索") && key.length <= 8) return true
+    }
+    // 退一步看地址：弹幕入口给的是 msearch: 之类的伪协议，不是片源
+    if (urls.isNotEmpty()) {
+        val allFake = urls.all { u ->
+            val s = u.trim().lowercase()
+            s.startsWith("msearch:") || s.startsWith("danmu:") ||
+                s.startsWith("barrage:") || s.contains("/danmu/")
+        }
+        if (allFake) return true
+    }
+    return false
 }
 
 /**
@@ -173,6 +215,8 @@ object EpNames {
     /** 同一线路里每条地址分别来自不同网盘 → 它们是同一部片子的备用源，不是分集 */
     private fun altLabels(pairs: List<Pair<String, String>>): List<String>? {
         if (pairs.size < 2 || pairs.size > 4) return null
+        // 网盘展开出来的分集指向同一个分享，只是文件序号不同，别当成备用源
+        if (pairs.any { it.first.contains("#tvbox_fi=") }) return null
         val labels = pairs.map { NetDiskResolver.diskLabel(it.first) ?: return null }
         return if (labels.toSet().size == labels.size) labels else null
     }

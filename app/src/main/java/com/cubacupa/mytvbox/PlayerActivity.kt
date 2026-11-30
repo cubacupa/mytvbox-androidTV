@@ -9,18 +9,24 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.ui.PlayerView
@@ -45,17 +51,33 @@ class PlayerActivity : AppCompatActivity() {
 
     private var player: ExoPlayer? = null
     private var listener: Player.Listener? = null
+    private lateinit var rootView: FrameLayout
     private lateinit var playerView: PlayerView
     private lateinit var titleView: TextView
     private lateinit var hintView: TextView
     private lateinit var resView: TextView
     private lateinit var clockView: TextView
+    /** 手机没有菜单键，控制条出现时给一个字幕入口 */
+    private var subBtn: TextView? = null
+    private val ORANGE = 0xFFFF8A00.toInt()
+    private val TEXT_DIM = 0xFFD0D0D0.toInt()
 
     /** 每次重建播放器 ++，所有回调入口先比代次 */
     private var gen = 0
     private var resolveJob: Job? = null
     /** 音轨提示每部片只说一次 */
     private var audioWarned = false
+    /** 「有字幕，菜单键选字幕」每集只说一次 */
+    private var textHinted = false
+    /** 用户挑过的字幕（轨道号 + 语言），切集重建播放器后自动套用 */
+    private var preferredTextKey: String? = null
+    /** 找不到同轨道号时的退路：只按语言 + 名字匹配 */
+    private var preferredTextSoft: String? = null
+    /** 同语言多条时（文件没写简繁），用这份字幕在轨列表里的位次认人 */
+    private var preferredTextPos = -1
+    private var textRestored = false
+    /** 字幕面板；非空表示正开着 */
+    private var subPanel: View? = null
 
     private var url = ""
     private var headers: Map<String, String> = emptyMap()
@@ -122,6 +144,10 @@ class PlayerActivity : AppCompatActivity() {
         private const val EXTRA_EXT = "ext"
         private const val EXTRA_FLAG = "flag"
 
+        /** 用户主动关掉字幕，切集后也保持关 */
+        private const val KEY_TEXT_OFF = SubTracks.KEY_OFF
+
+
         fun open(
             ctx: Context,
             url: String,
@@ -169,11 +195,14 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun buildUi() {
-        val root = FrameLayout(this)
+        rootView = FrameLayout(this)
+        val root = rootView
         playerView = PlayerView(this).apply {
             useController = true
             resizeMode = androidx.media3.ui.AspectRatioFrameLayout.RESIZE_MODE_FIT
             setBackgroundColor(Color.BLACK)
+            // 内嵌字幕（含 PGS 图形字幕）走 Canvas 渲染；不设的话默认也是它，显式写死防以后被改
+            subtitleView?.setViewType(androidx.media3.ui.SubtitleView.VIEW_TYPE_CANVAS)
         }
         root.addView(
             playerView,
@@ -223,11 +252,29 @@ class PlayerActivity : AppCompatActivity() {
         // 分辨率和时钟只在控制条出现时显示，平时不压画面
         resView.visibility = View.GONE
         clockView.visibility = View.GONE
+
+        // 手机没有菜单键：控制条里的「字幕」入口，电视不需要（有菜单键，也别挡画面）
+        if (!EntryActivity.isTv(this)) {
+            subBtn = overlayLabel("字幕").apply {
+                setOnClickListener { showTextMenu() }
+                visibility = View.GONE
+            }
+            root.addView(
+                subBtn,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END,
+                ).apply { topMargin = dp(64); marginEnd = dp(24) },
+            )
+        }
+
         playerView.setControllerVisibilityListener(
             PlayerView.ControllerVisibilityListener { visible ->
                 controllerVisible = visible == View.VISIBLE
                 resView.visibility = if (controllerVisible) View.VISIBLE else View.GONE
                 clockView.visibility = if (controllerVisible) View.VISIBLE else View.GONE
+                subBtn?.visibility = if (controllerVisible) View.VISIBLE else View.GONE
             },
         )
 
@@ -290,6 +337,294 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     /**
+     * 内嵌字幕：有字幕轨时提一句从哪进列表。字幕默认是关的，不选就一直不出。
+     * 轨道信息顺手打进日志，出了问题能看出这条线路到底带没带字幕。
+     */
+    private fun checkText(p: ExoPlayer, tracks: Tracks) {
+        val groups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+        if (groups.isEmpty()) {
+            Trace.i(TAG, "text 这条线路没有字幕轨")
+            return
+        }
+        val names = groups.flatMap { gr ->
+            (0 until gr.length).map { i ->
+                val f = gr.getTrackFormat(i)
+                "${f.sampleMimeType}/${f.language ?: "-"}/${f.label ?: "-"}"
+            }
+        }
+        Trace.i(TAG, "text ${names.size} 条：$names")
+        restoreTextPreference(p, groups)
+        if (textHinted) return
+        textHinted = true
+        showHint("有 ${names.size} 条字幕：菜单键选择", 4_000)
+    }
+
+    /** 把一部片的字幕轨按出现顺序摊平，位次就是这套文件里的稳定编号 */
+    private fun textChoices(groups: List<Tracks.Group>): List<TextChoice> {
+        val out = ArrayList<TextChoice>()
+        var pos = 0
+        groups.forEach { g ->
+            for (i in 0 until g.length) {
+                out += TextChoice(g.mediaTrackGroup, i, g.getTrackFormat(i), pos)
+                pos++
+            }
+        }
+        return out
+    }
+
+    /** 退出重进不再是空的：上次挑的那条从本地读回来 */
+    private fun restoreTextPreference(p: ExoPlayer, groups: List<Tracks.Group>) {
+        if (textRestored) return
+        textRestored = true
+        val key = preferredTextKey ?: return
+        if (key == KEY_TEXT_OFF) {
+            applyTextChoice(p, null, quiet = true)
+            return
+        }
+        val all = textChoices(groups)
+        // 精确键 + 位次最可靠；位次对不上（换了线路、轨道顺序变了）再退到精确键、最后只按语言认
+        val hit = all.firstOrNull { it.key == key && it.pos == preferredTextPos }
+            ?: all.firstOrNull { it.key == key }
+            ?: preferredTextSoft?.let { s ->
+                all.firstOrNull { it.softKey == s && it.pos == preferredTextPos }
+                    ?: all.firstOrNull { it.softKey == s }
+            }
+            ?: return
+        Trace.i(TAG, "text 套用记住的字幕：${hit.name} @${hit.pos}")
+        applyTextChoice(p, hit, quiet = true)
+    }
+
+    private inner class TextChoice(
+        val group: TrackGroup,
+        val index: Int,
+        val format: Format,
+        /** 在整条线路轨列表里的位次，同语言多条时靠它区分 */
+        val pos: Int,
+    ) {
+        /** 精确键：轨道号 + 语言 + 名字。同语言多条时靠轨道号区分 */
+        val key: String
+            get() = "id:${format.id.orEmpty()}|lang:${format.language.orEmpty().lowercase()}|${format.label.orEmpty()}"
+        /** 粗略键：换集后轨道号变了还能按语言找回同一条 */
+        val softKey: String
+            get() = "lang:${format.language.orEmpty().lowercase()}|${format.label.orEmpty()}"
+        val name: String get() = textName(format)
+    }
+
+    private fun applyTextChoice(p: ExoPlayer, c: TextChoice?, quiet: Boolean = false) {
+        val b = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        if (c == null) {
+            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            preferredTextKey = KEY_TEXT_OFF
+            preferredTextSoft = null
+            preferredTextPos = -1
+            if (!quiet) showHint("字幕：关")
+        } else {
+            b.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            b.setOverrideForType(TrackSelectionOverride(c.group, c.index))
+            preferredTextKey = c.key
+            preferredTextSoft = c.softKey
+            preferredTextPos = c.pos
+            if (!quiet) showHint("字幕：${c.name}")
+        }
+        p.trackSelectionParameters = b.build()
+        saveTextPref()
+    }
+
+    /** 字幕选择按片存盘：退出播放页、明天再进都接着用上次挑的那条 */
+    private fun loadTextPref() {
+        val p = SubPrefs.load(this, siteKey, nameBase, progBase, title)
+        preferredTextKey = p.key
+        preferredTextSoft = p.soft
+        preferredTextPos = p.pos
+        Trace.i(TAG, "text 记住的字幕：${p.key ?: "无"}")
+    }
+
+    private fun saveTextPref() {
+        SubPrefs.save(this, siteKey, nameBase, progBase, title, preferredTextKey, preferredTextSoft, preferredTextPos)
+        Trace.i(TAG, "text 记住字幕：${preferredTextKey ?: "无"} @$preferredTextPos")
+    }
+
+    /**
+     * 字幕列表。一条线路常带几十条字幕（多语言 + 不同版本），
+     * 按一下跳一条等于折磨，直接列出来挑。
+     */
+    private fun showTextMenu() {
+        val p = player ?: return
+        if (subPanel != null) {
+            hideTextMenu()
+            return
+        }
+        val groups = p.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+        if (groups.isEmpty()) {
+            showHint("这条线路没有字幕")
+            return
+        }
+
+        val all = textChoices(groups)
+        // 中文排最前、英语其次：几十条里翻找太费劲
+        val ordered = all.sortedBy {
+            when {
+                isChineseText(it.format) -> 0
+                it.format.language.orEmpty().lowercase().startsWith("en") -> 1
+                else -> 2
+            }
+        }
+        // 文件里没写简繁 / 地区，同语言的几条只能按顺序编号区分
+        val counts = ordered.groupingBy { it.name }.eachCount()
+        val seqMap = mutableMapOf<String, Int>()
+
+        var curKey: String? = null
+        if (!p.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)) {
+            groups.forEach { g ->
+                for (i in 0 until g.length) {
+                    if (g.isTrackSelected(i)) {
+                        curKey = TextChoice(g.mediaTrackGroup, i, g.getTrackFormat(i), -1).key
+                    }
+                }
+            }
+        }
+
+        // 面板开着时先把控制条收掉，否则方向键会被控制条的按钮抢走
+        playerView.useController = false
+
+        val mask = FrameLayout(this).apply {
+            setBackgroundColor(0x99000000.toInt())
+            isClickable = true
+            setOnClickListener { hideTextMenu() }
+        }
+        subPanel = mask
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xF5151515.toInt())
+            setPadding(dp(6), dp(8), dp(6), dp(8))
+        }
+        card.addView(TextView(this).apply {
+            text = "字幕 · 共 ${ordered.size} 条"
+            textSize = 14f
+            setTextColor(ORANGE)
+            setPadding(dp(12), dp(4), dp(12), dp(8))
+        })
+
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var firstRow: View? = null
+        var curRow: View? = null
+
+        fun addRow(text: String, checked: Boolean, onClick: () -> Unit) {
+            val row = TextView(this).apply {
+                this.text = (if (checked) "● " else "    ") + text
+                textSize = 15f
+                setTextColor(TEXT_DIM)
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setOnClickListener { onClick() }
+                /*
+                 * 没有触摸硬件的盒子上，第一下点只把焦点移过来、不触发点击，要再点一次。
+                 * 这里按下记坐标，抬起时位移够小就当一次点击，触屏一下即生效；
+                 * 位移大（在列表里拖动）则交给 ScrollView，遥控器走按键，都不受影响。
+                 */
+                var downX = 0f
+                var downY = 0f
+                setOnTouchListener { v, e ->
+                    when (e.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downX = e.rawX
+                            downY = e.rawY
+                            false
+                        }
+                        MotionEvent.ACTION_UP -> {
+                            val near = kotlin.math.abs(e.rawX - downX) < dp(12) &&
+                                kotlin.math.abs(e.rawY - downY) < dp(12)
+                            if (near) {
+                                v.performClick()
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        else -> false
+                    }
+                }
+                onFocusChangeListener = View.OnFocusChangeListener { v, has ->
+                    if (has) {
+                        v.setBackgroundColor(0x33FF8A00.toInt())
+                        (v as TextView).setTextColor(Color.WHITE)
+                    } else {
+                        v.setBackgroundColor(Color.TRANSPARENT)
+                        (v as TextView).setTextColor(TEXT_DIM)
+                    }
+                }
+            }
+            if (checked) curRow = row
+            if (firstRow == null) firstRow = row
+            col.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+
+        addRow("关闭字幕", curKey == null) {
+            applyTextChoice(p, null)
+            hideTextMenu()
+        }
+        ordered.forEach { c ->
+            val base = c.name
+            val total = counts[base] ?: 1
+            val n = (seqMap[base] ?: 0) + 1
+            seqMap[base] = n
+            val title = if (total > 1) "$base（$n）" else base
+            addRow(title, c.key == curKey) {
+                applyTextChoice(p, c)
+                hideTextMenu()
+            }
+        }
+
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            addView(col)
+        }
+        val rows = ordered.size + 1
+        val h = maxOf(minOf(rows * dp(40) + dp(8), dp(430)), dp(120))
+        card.addView(
+            scroll,
+            LinearLayout.LayoutParams(dp(430), h),
+        )
+
+        mask.addView(
+            card,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER,
+            ),
+        )
+        rootView.addView(
+            mask,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        val target = curRow ?: firstRow
+        target?.post { target.requestFocus() }
+    }
+
+    private fun hideTextMenu() {
+        val v = subPanel ?: return
+        subPanel = null
+        rootView.removeView(v)
+        playerView.useController = true
+    }
+
+    private fun isChineseText(f: Format): Boolean = SubTracks.isChinese(f)
+
+    private fun textName(f: Format): String = SubTracks.name(f)
+
+    /**
      * singleTop：播放页已在栈顶时不再新建实例，复用它重新加载，
      * 避免连点两次 OK 出现两个 ExoPlayer 同时出声。
      */
@@ -326,10 +661,14 @@ class PlayerActivity : AppCompatActivity() {
             headers = hk.indices.filter { it < hv.size }.associate { hk[it] to hv[it] }
         }
         if (url.isBlank()) { finish(); return }
+        hideTextMenu()
         resolveJob?.cancel()
         seekedOnReady = false
         completedFired = 0L
         audioWarned = false
+        textHinted = false
+        textRestored = false
+        loadTextPref()
         buildPlayer()
     }
 
@@ -357,6 +696,7 @@ class PlayerActivity : AppCompatActivity() {
             override fun onTracksChanged(tracks: Tracks) {
                 if (g != gen) return
                 checkAudio(p, tracks)
+                checkText(p, tracks)
             }
 
             override fun onPlaybackStateChanged(state: Int) {
@@ -436,7 +776,7 @@ class PlayerActivity : AppCompatActivity() {
 
     /** OK 键：继续播放/暂停，同时把遥控器操作说明亮一下 */
     private fun showHelp() {
-        showHint("← → 快退/快进 60 秒（长按连续）\n↑ ↓ 切集    OK 播放/暂停", 5_000)
+        showHint("← → 快退/快进 60 秒（长按连续）\n↑ ↓ 切集    OK 播放/暂停    菜单键 字幕列表", 5_000)
     }
 
     private fun saveProgress() {
@@ -483,6 +823,8 @@ class PlayerActivity : AppCompatActivity() {
                 url = resolved.first
                 headers = resolved.second
                 kind = ""
+                // 新一集要重新套用记住的字幕
+                textRestored = false
                 buildPlayer()
             } catch (e: CancellationException) {
                 throw e
@@ -518,8 +860,24 @@ class PlayerActivity : AppCompatActivity() {
      */
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val code = event.keyCode
+        // 字幕面板开着：按键交给面板（上下切焦点、OK 选中），BACK / 菜单键收起
+        if (subPanel != null) {
+            if (event.action == KeyEvent.ACTION_DOWN &&
+                (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE ||
+                    code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_CAPTIONS)
+            ) {
+                hideTextMenu()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
         if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
             if (event.action == KeyEvent.ACTION_DOWN) finish()
+            return true
+        }
+        // 菜单键（有些遥控器是字幕键）打开字幕列表：控制条弹出时也要能用，所以放在分流之前
+        if (code == KeyEvent.KEYCODE_MENU || code == KeyEvent.KEYCODE_CAPTIONS) {
+            if (event.action == KeyEvent.ACTION_DOWN) showTextMenu()
             return true
         }
         if (controllerVisible) return super.dispatchKeyEvent(event)
@@ -537,6 +895,12 @@ class PlayerActivity : AppCompatActivity() {
             KeyEvent.KEYCODE_DPAD_UP -> { startEp(epIdx - 1); return true }
             KeyEvent.KEYCODE_DPAD_DOWN -> { startEp(epIdx + 1); return true }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                // 长按 OK 打开字幕列表（部分遥控器没有菜单键）；只在第一次重复时响应，免得一路刷过去
+                if (event.repeatCount == 1) {
+                    showTextMenu()
+                    return true
+                }
+                if (event.repeatCount > 1) return true
                 player?.let {
                     if (it.isPlaying) it.pause() else it.play()
                 }

@@ -168,4 +168,32 @@ internal object MUi {
             mask.setOnClickListener { (parent as? ViewGroup)?.removeView(this@apply) }
         }
     }
+
+    /** 右侧抽屉：窄窄一列贴右边，上下留边，四角圆。点遮罩关闭并回调 */
+    fun sideSheet(ctx: Context, widthDp: Int, content: View, onDismiss: (() -> Unit)? = null): FrameLayout {
+        val mask = View(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
+            setBackgroundColor(Color.parseColor("#99000000"))
+        }
+        val panel = FrameLayout(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(ctx, widthDp), MATCH, Gravity.END).apply {
+                setMargins(0, dp(ctx, 12), dp(ctx, 12), dp(ctx, 12))
+            }
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(color(ctx, R.color.m_surface))
+                cornerRadius = dp(ctx, 16).toFloat()
+            }
+        }
+        panel.addView(content, FrameLayout.LayoutParams(MATCH, MATCH))
+        return FrameLayout(ctx).apply {
+            layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
+            addView(mask)
+            addView(panel)
+            mask.setOnClickListener {
+                onDismiss?.invoke()
+                (parent as? ViewGroup)?.removeView(this@apply)
+            }
+        }
+    }
 }

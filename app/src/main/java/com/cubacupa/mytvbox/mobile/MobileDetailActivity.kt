@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -17,6 +18,7 @@ import androidx.lifecycle.lifecycleScope
 import coil.load
 import com.cubacupa.mytvbox.DoubanStore
 import com.cubacupa.mytvbox.EpNames
+import com.cubacupa.mytvbox.NetDiskEpisodes
 import com.cubacupa.mytvbox.NetDiskResolver
 import com.cubacupa.mytvbox.NetUrl
 import com.cubacupa.mytvbox.PlayLauncher
@@ -26,6 +28,7 @@ import com.cubacupa.mytvbox.Site
 import com.cubacupa.mytvbox.TvConfig
 import com.cubacupa.mytvbox.Trace
 import com.cubacupa.mytvbox.realLines
+import com.cubacupa.mytvbox.preferDisks
 import com.cubacupa.mytvbox.Vod
 import com.cubacupa.mytvbox.VodMark
 import com.cubacupa.mytvbox.VodMarkStore
@@ -57,6 +60,9 @@ class MobileDetailActivity : AppCompatActivity() {
 
     companion object {
         private var pending: Triple<Site, Vod, TvConfig?>? = null
+
+        /** 本页自己渲染的线路 chip 的标记，用来识别插件塞进来的 View */
+        private const val LINE_CHIP_TAG = "tvbox-line-chip"
         fun open(ctx: Context, site: Site, vod: Vod, cfg: TvConfig?) {
             pending = Triple(site, vod, cfg)
             ctx.startActivity(Intent(ctx, MobileDetailActivity::class.java))
@@ -199,6 +205,17 @@ class MobileDetailActivity : AppCompatActivity() {
         lineBox = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP)
+            // 采集插件会反射直接往线路行塞自己的入口，只认本页渲染的 chip
+            setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+                override fun onChildViewAdded(parent: View, child: View) {
+                    if (child.tag == LINE_CHIP_TAG) return
+                    Trace.i("detail", "收走插件塞的入口：${(child as? TextView)?.text}")
+                    child.visibility = View.GONE
+                    parent.post { (parent as? ViewGroup)?.removeView(child) }
+                }
+
+                override fun onChildViewRemoved(parent: View, child: View) = Unit
+            })
         }
         lineScroll.addView(lineBox)
         body.addView(lineScroll)
@@ -244,21 +261,27 @@ class MobileDetailActivity : AppCompatActivity() {
         val v = vod ?: return
         lifecycleScope.launch {
             status.text = "正在获取详情…"
+            // 搜索结果可能只带一条插件塞的假线路；这种不算「已有线路」，仍要去问详情
+            val haveLines = v.lines.realLines().isNotEmpty()
+            Trace.i("detail", "load site=${s.key} id=${v.id} name=${v.name} " +
+                "lines=${v.lines.map { it.flag }}/${v.lines.realLines().size} 请求=${!haveLines}")
             val d = try {
                 val cfgLocal = cfg
                 when {
-                    v.lines.isNotEmpty() -> v
+                    haveLines -> v
                     cfgLocal != null -> MobileRepo(this@MobileDetailActivity).detail(s, v.id)
                     else -> null
                 }
             } catch (e: Throwable) {
                 status.text = "详情失败：${e.message}"
+                Trace.i("detail", "抛出 ${e.message}")
                 null
             }
+            Trace.i("detail", "回包 ${d?.name} lines=${d?.lines?.size} ${d?.lines?.map { it.flag }}")
             if (isFinishing) return@launch
             val raw = d ?: v
             // 插件塞的弹幕搜索入口不是片源，线路和集数都按剔完的算
-            val result = raw.copy(lines = raw.lines.realLines())
+            val result = raw.copy(lines = raw.lines.realLines().preferDisks())
             full = result
             VodMarkStore.patchHistory(this@MobileDetailActivity, s.key, v.id, result.type, result.pic)
             lineIdx = defaultLine(result)
@@ -267,6 +290,34 @@ class MobileDetailActivity : AppCompatActivity() {
             refreshWatched()
             renderEps()
             status.text = ""
+            expandNetDisk(result)
+        }
+    }
+
+    /**
+     * 站点常把整季写成一条分享链（「第1集 + 同一个地址」），真正的集数在网盘目录里。
+     * 读一次目录、摊开成分集，再重画选集。
+     */
+    private var expanding = false
+    private var expandedKey: String? = null
+
+    private fun expandNetDisk(v: Vod) {
+        if (expanding || v.lines.isEmpty()) return
+        val key = "${v.id}|${v.lines.map { it.urls.size }}"
+        if (expandedKey == key) return
+        expanding = true
+        lifecycleScope.launch {
+            val ex = try { NetDiskEpisodes.expandAll(v) } catch (e: Throwable) { v }
+            expanding = false
+            expandedKey = key
+            if (isFinishing || isDestroyed) return@launch
+            if (ex.lines == v.lines) return@launch
+            Trace.i("eps", "网盘展开后重画：${ex.lines.map { it.flag to it.urls.size }}")
+            val keep = NetDiskEpisodes.bestIndex(ex.lines, lineIdx)
+            full = ex
+            if (keep in ex.lines.indices) lineIdx = keep
+            renderLines(ex)
+            renderEps()
         }
     }
 
@@ -286,7 +337,7 @@ class MobileDetailActivity : AppCompatActivity() {
                 lineIdx = i
                 renderLines(v)
                 renderEps()
-            }
+            }.apply { tag = LINE_CHIP_TAG }
             lineBox.addView(chip)
         }
     }

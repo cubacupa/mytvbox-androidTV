@@ -33,6 +33,11 @@ object NetDiskResolver {
     var lastError: String = ""
         private set
 
+    /** 已经能直接给用户看的完整句子（比如「分享已失效」），有就用它，不再拼前缀 */
+    @Volatile
+    var lastTip: String = ""
+        private set
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -90,7 +95,7 @@ object NetDiskResolver {
     }
 
     /** 从分享链提取标识。夸克/UC 是 /s/<pwd_id>，百度是 /s/1<surl> 或 share/init?surl= */
-    private enum class Disk { QUARK, UC, BAIDU, NONE }
+    private enum class Disk { QUARK, UC, BAIDU, ALI, NONE }
 
     private fun detect(url: String): Pair<Disk, String> {
         val u = url.replace("http://", "https://")
@@ -103,6 +108,8 @@ object NetDiskResolver {
                 Disk.BAIDU to Regex("pan\\.baidu\\.com/(?:share|wap)/init\\?surl=([^&]+)").find(u)!!.groupValues[1]
             Regex("pan\\.baidu\\.com/s/1([^?]+)").containsMatchIn(u) ->
                 Disk.BAIDU to Regex("pan\\.baidu\\.com/s/1([^?]+)").find(u)!!.groupValues[1]
+            Regex("(?:alipan|aliyundrive)\\.com/s/([A-Za-z0-9]+)").containsMatchIn(u) ->
+                Disk.ALI to Regex("(?:alipan|aliyundrive)\\.com/s/([A-Za-z0-9]+)").find(u)!!.groupValues[1]
             else -> Disk.NONE to ""
         }
     }
@@ -110,20 +117,154 @@ object NetDiskResolver {
     /** 入口：分享链 → 直链。失败返回 null（调用方退回嗅探/报错）。 */
     suspend fun resolve(pageUrl: String): Result? = withContext(Dispatchers.IO) {
         lastError = ""
+        lastTip = ""
         val (disk, id) = detect(pageUrl)
         if (disk == Disk.NONE || id.isBlank()) return@withContext null
         Trace.i("netdisk", "resolve ${disk.name} id=$id")
         try {
             when (disk) {
-                Disk.QUARK -> resolveQuark(id)
-                Disk.UC -> resolveUc(id)
+                Disk.QUARK -> resolveQuark(id, fileIndex(pageUrl))
+                Disk.UC -> resolveUc(id, fileIndex(pageUrl))
                 Disk.BAIDU -> resolveBaidu(pageUrl)
+                Disk.ALI -> resolveAli(id, pageUrl)
                 else -> null
             }
         } catch (e: Throwable) {
             Trace.e("netdisk", "resolve 异常: ${e.message}")
             if (lastError.isBlank()) lastError = "网盘接口异常"
             null
+        }
+    }
+
+    /**
+     * 分享里的视频文件名（按名称排序）。
+     *
+     * 站点常把一整季只塞一条分享链，集数信息在网盘目录里而不是在 play_url 里。
+     * 这里只读目录、不转存，用来把「一条分享」展开成分集。
+     * 夸克 / UC 的分享目录匿名（不登录）就能读。
+     */
+    suspend fun expandShare(pageUrl: String): List<String> = withContext(Dispatchers.IO) {
+        val (disk, id) = detect(pageUrl)
+        if (id.isBlank()) return@withContext emptyList()
+        try {
+            when (disk) {
+                Disk.QUARK -> quarkVideos(id)
+                Disk.UC -> ucVideos(id)
+                else -> emptyList()
+            }
+        } catch (e: Throwable) {
+            Trace.i("netdisk", "expand 失败: ${e.message}")
+            emptyList()
+        }
+    }
+
+    /** 展开后的地址带「第几个文件」标记，播放时按它挑文件 */
+    fun fileIndex(url: String): Int =
+        Regex("#tvbox_fi=(\\d+)").find(url)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+    private val VID_RE = Regex("\\.(mp4|mkv|m3u8|ts|avi|mov|flv|wmv|rmvb)$", RegexOption.IGNORE_CASE)
+
+    private fun isVideo(o: JSONObject): Boolean =
+        o.optInt("category", -1) == 1 || o.optString("file_name").contains(VID_RE)
+
+    private fun quarkVideos(pwdId: String): List<String> {
+        val t = JSONObject(post("$quarkHost/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
+            "{\"passcode\":\"\",\"pwd_id\":\"$pwdId\"}", "", QUARK_UA, quarkHome))
+        if (t.optInt("status") != 200) {
+            Trace.i("netdisk", "夸克目录 token 失败: ${t.optString("message")}")
+            return emptyList()
+        }
+        val stoken = (t.optJSONObject("data") ?: t).optString("stoken").replace(" ", "+")
+        val detailUrl = "$quarkHost/share/sharepage/detail?pr=ucpro&fr=pc&uc_param_str=&pwd_id=$pwdId" +
+            "&stoken=${enc(stoken)}&pdir_fid=0&force=0&_page=1&_size=100&_fetch_total=1"
+        var list = JSONObject(get(detailUrl, "", QUARK_UA, quarkHome))
+            .optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
+        // 根只有一个文件夹就进去一层，集数都在里面
+        if (list.length() == 1 && list.optJSONObject(0)?.optInt("file_type", 0) == 0) {
+            val sub = list.optJSONObject(0)!!.optString("fid")
+            list = JSONObject(get(detailUrl.replace("pdir_fid=0", "pdir_fid=$sub"), "", QUARK_UA, quarkHome))
+                .optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
+        }
+        val out = ArrayList<String>()
+        for (i in 0 until list.length()) {
+            val o = list.optJSONObject(i) ?: continue
+            if (isVideo(o)) out += o.optString("file_name")
+        }
+        out.sort()
+        Trace.i("netdisk", "夸克分享 $pwdId 里 ${out.size} 个视频：${out.take(3)}…")
+        return out
+    }
+
+    private fun ucVideos(pwdId: String): List<String> {
+        val t = JSONObject(post("$ucHost/share/sharepage/v2/detail?pr=UCBrowser&fr=pc",
+            "{\"passcode\":\"\",\"pwd_id\":\"$pwdId\"}", "", UC_UA, ucHome))
+        if (t.optInt("status") != 200) {
+            Trace.i("netdisk", "UC 目录 token 失败: ${t.optString("message")}")
+            return emptyList()
+        }
+        val stoken = (t.optJSONObject("data")?.optJSONObject("token_info")?.optString("stoken")
+            ?: t.optJSONObject("data")?.optString("stoken") ?: "").replace(" ", "+")
+        val detailUrl = "$ucHost/share/sharepage/detail?pr=UCBrowser&fr=pc&pwd_id=$pwdId&stoken=${enc(stoken)}" +
+            "&pdir_fid=0&force=0&_page=1&_size=100&_fetch_total=1"
+        var list = JSONObject(get(detailUrl, "", UC_UA, ucHome))
+            .optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
+        if (list.length() == 1 && list.optJSONObject(0)?.optInt("file_type", 0) == 0) {
+            val sub = list.optJSONObject(0)!!.optString("fid")
+            list = JSONObject(get(detailUrl.replace("pdir_fid=0", "pdir_fid=$sub"), "", UC_UA, ucHome))
+                .optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
+        }
+        val out = ArrayList<String>()
+        for (i in 0 until list.length()) {
+            val o = list.optJSONObject(i) ?: continue
+            if (isVideo(o)) out += o.optString("file_name")
+        }
+        out.sort()
+        Trace.i("netdisk", "UC 分享 $pwdId 里 ${out.size} 个视频：${out.take(3)}…")
+        return out
+    }
+
+    /**
+     * 阿里云盘：还没有登录态和直链解析，但分享是死是活可以匿名查。
+     * 死了就说「分享已失效」，别让用户对着「网盘解析失败」猜。
+     */
+    private fun resolveAli(shareId: String, pageUrl: String): Result? {
+        val pwd = Regex("[?&]pwd=([A-Za-z0-9]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val why = aliDeadReason(shareId, pwd)
+        if (why != null) {
+            lastError = "分享已失效"
+            lastTip = "阿里云盘$why，这条线路看不了"
+            Trace.i("netdisk", "阿里分享失效 $shareId：$why")
+        } else {
+            lastError = "阿里云盘暂不支持在线播放"
+            lastTip = "阿里云盘分享要在网盘 App 里打开"
+            Trace.i("netdisk", "阿里分享有效但无法解析直链 $shareId")
+        }
+        return null
+    }
+
+    /** 阿里分享失效原因；返回 null 表示分享还能打开（或查不到，别误报） */
+    private fun aliDeadReason(shareId: String, pwd: String): String? {
+        val body = "{\"share_id\":\"$shareId\",\"share_pwd\":\"$pwd\"}"
+        val raw = try {
+            post(
+                "https://api.alipan.com/adrive/v2/share_link/get_share_by_anonymous?share_id=$shareId",
+                body, "", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120",
+                "https://www.alipan.com/",
+            )
+        } catch (e: Throwable) {
+            Trace.e("netdisk", "阿里分享状态查询失败: ${e.message}")
+            return null
+        }
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val code = o.optString("code")
+        Trace.i("netdisk", "阿里分享 $shareId code=$code msg=${o.optString("message")}")
+        return when {
+            code.isBlank() -> null
+            code.contains("Cancelled", true) -> "分享已被分享者取消"
+            code.contains("Expired", true) -> "分享已过期"
+            code.contains("Forbidden", true) -> "分享被屏蔽"
+            code.contains("NotFound", true) -> "分享不存在"
+            else -> "分享打不开（$code）"
         }
     }
 
@@ -199,7 +340,7 @@ object NetDiskResolver {
     private val quarkHost = "https://drive-pc.quark.cn/1/clouddrive"
     private val quarkHome = "https://pan.quark.cn/"
 
-    private fun resolveQuark(pwdId: String): Result? {
+    private fun resolveQuark(pwdId: String, pick: Int = 0): Result? {
         var ck = cookie("pan.quark.cn")
         if (!ck.contains("__pus") && !ck.contains("__puus")) {
             lastError = "夸克未登录"; Trace.i("netdisk", "夸克未登录"); return null
@@ -214,29 +355,33 @@ object NetDiskResolver {
             Trace.i("netdisk", "夸克 stoken 失败: ${t.optString("message")}"); return null
         }
         var stoken = (t.optJSONObject("data") ?: t).optString("stoken").replace(" ", "+")
+        fun detailUrl(pdir: String) =
+            "$quarkHost/share/sharepage/detail?pr=ucpro&fr=pc&uc_param_str=&pwd_id=$pwdId" +
+                "&stoken=${enc(stoken)}&pdir_fid=$pdir&force=0&_page=1&_size=100" +
+                "&_fetch_banner=1&_fetch_share=1&_fetch_total=1&_sort=file_type%3Aasc%2Cupdated_at%3Adesc"
         // 2) 分享详情（根）
-        val detailUrl = "$quarkHost/share/sharepage/detail?pr=ucpro&fr=pc&uc_param_str=&pwd_id=$pwdId" +
-            "&stoken=${enc(stoken)}&pdir_fid=0&force=0&_page=1&_size=100&_fetch_banner=1&_fetch_share=1&_fetch_total=1&_sort=file_type%3Aasc%2Cupdated_at%3Adesc"
-        var detail = JSONObject(get(detailUrl, ck, QUARK_UA, quarkHome))
+        var pdir = "0"
+        var detail = JSONObject(get(detailUrl(pdir), ck, QUARK_UA, quarkHome))
         // 3) 若根是单个文件夹，进去一层拿真正的视频
         var list = (detail.optJSONObject("data")?.optJSONArray("list")) ?: JSONArray()
         if (list.length() == 1 && list.optJSONObject(0)?.optInt("file_type", 0) == 0) {
-            val subFid = list.optJSONObject(0)!!.optString("fid")
-            val subUrl = detailUrl.replace("pdir_fid=0", "pdir_fid=$subFid")
-            detail = JSONObject(get(subUrl, ck, QUARK_UA, quarkHome))
+            pdir = list.optJSONObject(0)!!.optString("fid")
+            detail = JSONObject(get(detailUrl(pdir), ck, QUARK_UA, quarkHome))
             list = detail.optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
         }
-        // 找到第一个视频文件（category=1）
-        var fileFid = ""; var fileToken = ""; var videoName = ""
+        // 视频按文件名排序，与 expandShare 展开分集时的顺序保持一致，按 pick 取那一集
+        val vids = ArrayList<JSONObject>()
         for (i in 0 until list.length()) {
             val it = list.optJSONObject(i) ?: continue
-            if (it.optInt("category", -1) == 1 || it.optString("file_name").contains(Regex("\\.(mp4|mkv|m3u8|ts|avi|mov)$", RegexOption.IGNORE_CASE))) {
-                fileFid = it.optString("fid"); fileToken = it.optString("share_fid_token")
-                videoName = it.optString("file_name")
-                break
-            }
+            if (isVideo(it)) vids += it
         }
-        if (fileFid.isBlank()) { lastError = "分享里没找到视频"; Trace.i("netdisk", "夸克分享里没找到视频"); return null }
+        vids.sortBy { it.optString("file_name") }
+        val picked = vids.getOrNull(pick) ?: vids.firstOrNull()
+        if (picked == null) { lastError = "分享里没找到视频"; Trace.i("netdisk", "夸克分享里没找到视频"); return null }
+        val fileFid = picked.optString("fid")
+        val fileToken = picked.optString("share_fid_token")
+        val videoName = picked.optString("file_name")
+        Trace.i("netdisk", "夸克取第 ${pick + 1}/${vids.size} 个：$videoName")
         // 4) 找/建导入文件夹
         val toFid = quarkImportFid(ck)
         // 已经转存过就直接复用，别每次都往网盘塞一份 7GB
@@ -253,20 +398,24 @@ object NetDiskResolver {
         // 要转存了：先把旧片冲掉（不然空间不够，尤其 UC 只有 10GB）
         recycleOld("quark", quarkHost, "ucpro", toFid, videoName, ck, QUARK_UA, quarkHome)
         // 5) 转存（用详情里的 fid/token，注意 share_fid_token 是一次性的，重新取一次详情）
-        val fresh = JSONObject(get(detailUrl, ck, QUARK_UA, quarkHome))
+        // 只转存这一集：整季动辄三十几 G，全拉进网盘直接爆空间
+        val fresh = JSONObject(get(detailUrl(pdir), ck, QUARK_UA, quarkHome))
         val freshList = fresh.optJSONObject("data")?.optJSONArray("list") ?: list
-        val fidTok = ArrayList<Pair<String, String>>()
+        var freshFid = ""; var freshTok = ""
         for (i in 0 until freshList.length()) {
             val it = freshList.optJSONObject(i) ?: continue
-            fidTok += it.optString("fid") to it.optString("share_fid_token")
+            if (it.optString("file_name") == videoName) {
+                freshFid = it.optString("fid"); freshTok = it.optString("share_fid_token"); break
+            }
         }
+        if (freshFid.isBlank()) { freshFid = fileFid; freshTok = fileToken }
         val saveBody = JSONObject()
-            .put("fid_list", JSONArray(fidTok.map { it.first }))
-            .put("fid_token_list", JSONArray(fidTok.map { it.second }))
+            .put("fid_list", JSONArray(listOf(freshFid)))
+            .put("fid_token_list", JSONArray(listOf(freshTok)))
             .put("to_pdir_fid", toFid)
             .put("pwd_id", pwdId)
             .put("stoken", stoken)
-            .put("pdir_fid", "0")
+            .put("pdir_fid", pdir)
             .put("scene", "link").toString()
         val save = JSONObject(post("$quarkHost/share/sharepage/save?pr=ucpro&fr=pc&uc_param_str=&entry=update_share",
             saveBody, ck, QUARK_UA, quarkHome))
@@ -571,7 +720,7 @@ object NetDiskResolver {
     private val ucHost = "https://pc-api.uc.cn/1/clouddrive"
     private val ucHome = "https://drive.uc.cn/"
 
-    private fun resolveUc(pwdId: String): Result? {
+    private fun resolveUc(pwdId: String, pick: Int = 0): Result? {
         var ck = cookie("drive.uc.cn")
         if (!ck.contains("__pus") && !ck.contains("__puus")) {
             lastError = "UC 未登录"; Trace.i("netdisk", "UC 未登录"); return null
@@ -583,23 +732,30 @@ object NetDiskResolver {
         if (t.optInt("status") != 200) { Trace.i("netdisk", "UC stoken 失败: ${t.optString("message")}"); return null }
         var stoken = (t.optJSONObject("data")?.optJSONObject("token_info")?.optString("stoken")
             ?: t.optJSONObject("data")?.optString("stoken") ?: "").replace(" ", "+")
-        val detailUrl = "$ucHost/share/sharepage/detail?pr=UCBrowser&fr=pc&pwd_id=$pwdId&stoken=${enc(stoken)}" +
-            "&pdir_fid=0&force=0&_page=1&_size=100&_fetch_banner=1&_fetch_share=1&_fetch_total=1&_sort=file_type%3Aasc%2Cupdated_at%3Adesc"
-        var detail = JSONObject(get(detailUrl, ck, UC_UA, ucHome))
+        fun detailUrl(pdir: String) =
+            "$ucHost/share/sharepage/detail?pr=UCBrowser&fr=pc&pwd_id=$pwdId&stoken=${enc(stoken)}" +
+                "&pdir_fid=$pdir&force=0&_page=1&_size=100&_fetch_banner=1&_fetch_share=1&_fetch_total=1" +
+                "&_sort=file_type%3Aasc%2Cupdated_at%3Adesc"
+        var pdir = "0"
+        var detail = JSONObject(get(detailUrl(pdir), ck, UC_UA, ucHome))
         var list = detail.optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
         if (list.length() == 1 && list.optJSONObject(0)?.optInt("file_type", 0) == 0) {
-            val subFid = list.optJSONObject(0)!!.optString("fid")
-            detail = JSONObject(get(detailUrl.replace("pdir_fid=0", "pdir_fid=$subFid"), ck, UC_UA, ucHome))
+            pdir = list.optJSONObject(0)!!.optString("fid")
+            detail = JSONObject(get(detailUrl(pdir), ck, UC_UA, ucHome))
             list = detail.optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
         }
-        var fileFid = ""; var videoName = ""
+        // 与 expandShare 同序：按文件名排序后取第 pick 个
+        val vids = ArrayList<JSONObject>()
         for (i in 0 until list.length()) {
             val it = list.optJSONObject(i) ?: continue
-            if (it.optInt("category", -1) == 1 || it.optString("file_name").contains(Regex("\\.(mp4|mkv|m3u8|ts|avi)$", RegexOption.IGNORE_CASE))) {
-                fileFid = it.optString("fid"); videoName = it.optString("file_name"); break
-            }
+            if (isVideo(it)) vids += it
         }
-        if (fileFid.isBlank()) { lastError = "UC 分享里没找到视频"; Trace.i("netdisk", "UC 分享里没找到视频"); return null }
+        vids.sortBy { it.optString("file_name") }
+        val picked = vids.getOrNull(pick) ?: vids.firstOrNull()
+        if (picked == null) { lastError = "UC 分享里没找到视频"; Trace.i("netdisk", "UC 分享里没找到视频"); return null }
+        val videoName = picked.optString("file_name")
+        val fileFid = picked.optString("fid")
+        Trace.i("netdisk", "UC 取第 ${pick + 1}/${vids.size} 个：$videoName")
         val toFid = ucImportFid(ck)
         // 已有同名副本就直接复用，避免重复占网盘空间
         var existed = findExistingFid(ucHost, "UCBrowser", toFid, videoName, ck, UC_UA, ucHome)
@@ -614,16 +770,25 @@ object NetDiskResolver {
         }
         // 要转存了：先把旧片冲掉（UC 免费号 10GB，不清就装不下）
         recycleOld("uc", ucHost, "UCBrowser", toFid, videoName, ck, UC_UA, ucHome)
-        val fidTok = ArrayList<Pair<String, String>>()
-        for (i in 0 until list.length()) {
-            val it = list.optJSONObject(i) ?: continue
-            fidTok += it.optString("fid") to it.optString("share_fid_token")
+        // 只转存这一集（整季三十几 G，免费号放不下）
+        val fresh = JSONObject(get(detailUrl(pdir), ck, UC_UA, ucHome))
+        val freshList = fresh.optJSONObject("data")?.optJSONArray("list") ?: list
+        var freshFid = ""; var freshTok = ""
+        for (i in 0 until freshList.length()) {
+            val it = freshList.optJSONObject(i) ?: continue
+            if (it.optString("file_name") == videoName) {
+                freshFid = it.optString("fid"); freshTok = it.optString("share_fid_token"); break
+            }
+        }
+        if (freshFid.isBlank()) {
+            freshFid = fileFid
+            freshTok = picked.optString("share_fid_token")
         }
         val saveBody = JSONObject()
-            .put("fid_list", JSONArray(fidTok.map { it.first }))
-            .put("fid_token_list", JSONArray(fidTok.map { it.second }))
+            .put("fid_list", JSONArray(listOf(freshFid)))
+            .put("fid_token_list", JSONArray(listOf(freshTok)))
             .put("to_pdir_fid", toFid).put("pwd_id", pwdId).put("stoken", stoken)
-            .put("pdir_fid", "0").put("scene", "link").toString()
+            .put("pdir_fid", pdir).put("scene", "link").toString()
         val save = JSONObject(post("$ucHost/share/sharepage/save?pr=UCBrowser&fr=pc&entry=update_share",
             saveBody, ck, UC_UA, ucHome))
         if (save.optInt("status") != 200) {

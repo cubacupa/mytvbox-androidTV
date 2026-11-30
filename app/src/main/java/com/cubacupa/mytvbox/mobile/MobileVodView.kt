@@ -48,6 +48,9 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
     private val filterValues = mutableMapOf<String, String>()
     private var page = 1
     private var pageCount = 1
+    /** 插件不给总页数：翻页只能靠「翻到空页」判断结束 */
+    private var openEnded = false
+    private var exhausted = false
     private var loading = false
     private val items = mutableListOf<Vod>()
     private val adapter = VodGridAdapter { openDetail(it) }
@@ -442,6 +445,8 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
         val my = ++fetchSeq
         page = 1
         pageCount = 1
+        openEnded = false
+        exhausted = false
         loading = true
         spinner.visibility = View.VISIBLE
         statusView.text = "【${site.name} / ${cat.name}】加载中…"
@@ -454,9 +459,13 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                 setItems(r.videos)
                 page = r.page.coerceAtLeast(1)
                 pageCount = r.pageCount.coerceAtLeast(page)
-                statusView.text = if (r.videos.isEmpty()) {
-                    "【${cat.name}】${r.msg.ifBlank { "这个分类没有内容" }}"
-                } else "【${cat.name}】共 ${if (r.total > 0) r.total else r.videos.size} 部"
+                openEnded = r.openEnded
+                statusView.text = when {
+                    r.videos.isEmpty() -> "【${cat.name}】${r.msg.ifBlank { "这个分类没有内容" }}"
+                    r.total > 0 -> "【${cat.name}】共 ${r.total} 部"
+                    // 网盘站不给总数，只有每页固定条数，别把一页的数量说成总数
+                    else -> "【${cat.name}】已加载 ${r.videos.size} 部 · 下滑继续加载"
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -474,7 +483,7 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
     private fun loadMore() {
         val site = repo.current ?: return
         val cat = currentCat ?: return
-        if (loading || page >= pageCount) return
+        if (loading || exhausted || (!openEnded && page >= pageCount)) return
         val my = ++fetchSeq
         val next = page + 1
         loading = true
@@ -485,14 +494,21 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                 val r = repo.category(site, cat.id, next, filterValues.toMap())
                 if (my != fetchSeq) return@launch
                 if (r.videos.isEmpty()) {
+                    // 网页列表翻到底：记住别再请求，标题也别再挂着「下滑继续」
+                    exhausted = true
                     pageCount = page
+                    statusView.text = "已加载 ${items.size} 部 · 没有更多了"
                     return@launch
                 }
                 DoubanStore.warm(r.videos)
                 setItems(items + r.videos)
                 page = next
-                pageCount = r.pageCount.coerceAtLeast(page)
-                statusView.text = "已加载 ${items.size} 部 · 第 $page/$pageCount 页"
+                if (r.openEnded) openEnded = true else pageCount = r.pageCount.coerceAtLeast(page)
+                statusView.text = if (openEnded) {
+                    "已加载 ${items.size} 部 · 第 $page 页"
+                } else {
+                    "已加载 ${items.size} 部 · 第 $page/$pageCount 页"
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {

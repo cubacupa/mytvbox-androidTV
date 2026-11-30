@@ -31,6 +31,9 @@ class DetailActivity : AppCompatActivity() {
     companion object {
         private var pending: Pending? = null
 
+        /** 给本页自己渲染的线路 chip 打的标记，用来识别插件塞进来的 View */
+        private const val LINE_CHIP_TAG = "tvbox-line-chip"
+
         data class Pending(val cfg: TvConfig?, val site: Site, val vod: Vod)
 
         fun open(ctx: Context, cfg: TvConfig?, site: Site, vod: Vod) {
@@ -108,6 +111,18 @@ class DetailActivity : AppCompatActivity() {
         desc = findViewById(R.id.desc)
         tagRow = findViewById(R.id.tagRow)
         lineRow = findViewById(R.id.lineRow)
+        // 采集插件会用反射直接往线路行 addView 塞自己的入口（弹幕搜索之类），
+        // 完全绕开数据层的清洗。这里守着容器：只认本页渲染的 chip，其它一律收走。
+        lineRow.setOnHierarchyChangeListener(object : android.view.ViewGroup.OnHierarchyChangeListener {
+            override fun onChildViewAdded(parent: View, child: View) {
+                if (child.tag == LINE_CHIP_TAG) return
+                Trace.i("detail", "收走插件塞的入口：${(child as? TextView)?.text}")
+                child.visibility = View.GONE
+                parent.post { (parent as? ViewGroup)?.removeView(child) }
+            }
+
+            override fun onChildViewRemoved(parent: View, child: View) = Unit
+        })
         lineLabel = findViewById(R.id.lineLabel)
         epTitle = findViewById(R.id.epTitle)
         epGrid = findViewById(R.id.epGrid)
@@ -344,6 +359,9 @@ class DetailActivity : AppCompatActivity() {
     private fun visibleLines(v: Vod): List<PlayLine> {
         // 插件塞的弹幕搜索入口先剔掉，它不是片源
         val real = v.lines.realLines()
+        if (real.size != v.lines.size) {
+            Trace.i("detail", "剔掉假线路：${v.lines.map { it.flag }} → ${real.map { it.flag }}")
+        }
         val s = site
         val bracketOnly = s?.name?.contains("流映") == true ||
             s?.key?.contains("kanju", true) == true ||
@@ -356,8 +374,8 @@ class DetailActivity : AppCompatActivity() {
     }
 
     private fun applyDetail(v: Vod, origin: String) {
-        val lines = visibleLines(v)
-        val shown = if (lines.size == v.lines.size) v else v.copy(lines = lines)
+        val lines = visibleLines(v).preferDisks()
+        val shown = if (lines == v.lines) v else v.copy(lines = lines)
         full = shown
         val s = site
         if (s != null) {
@@ -380,6 +398,39 @@ class DetailActivity : AppCompatActivity() {
             status.text = "这个站没有可用线路"
         } else {
             status.text = ""
+        }
+        expandNetDisk(shown)
+    }
+
+    /**
+     * 站点常把整季写成一条分享链（「第1集 + 同一个地址」重复几遍），
+     * 真正的集数在网盘目录里。异步读一次目录，摊开成分集再重画一次。
+     */
+    private var expanding = false
+    private var expandedKey: String? = null
+
+    private fun expandNetDisk(v: Vod) {
+        if (expanding || v.lines.isEmpty()) return
+        val key = "${v.id}|${v.lines.map { it.urls.size }}"
+        if (expandedKey == key) return
+        expanding = true
+        lifecycleScope.launch {
+            val ex = try { NetDiskEpisodes.expandAll(v) } catch (e: Throwable) { v }
+            expanding = false
+            expandedKey = key
+            if (isFinishing || isDestroyed) return@launch
+            if (ex.lines == v.lines) return@launch
+            val cur = full ?: return@launch
+            Trace.i("eps", "网盘展开后重画：${ex.lines.map { it.flag to it.urls.size }}")
+            val keep = NetDiskEpisodes.bestIndex(ex.lines, lineIdx)
+            applyDetail(cur.copy(lines = ex.lines), metaOrigin)
+            // 展开不该把用户选好的线路跳回默认
+            if (keep in ex.lines.indices) {
+                lineIdx = keep
+                full?.let { renderLines(it) }
+                renderEpisodes()
+                updatePlayBtn()
+            }
         }
     }
 
@@ -433,6 +484,7 @@ class DetailActivity : AppCompatActivity() {
         v.lines.forEachIndexed { i, line ->
             val tv = TextView(this).apply {
                 text = line.flag.ifBlank { "线路${i + 1}" }
+                tag = LINE_CHIP_TAG
                 textSize = 12f
                 gravity = android.view.Gravity.CENTER
                 maxLines = 1
