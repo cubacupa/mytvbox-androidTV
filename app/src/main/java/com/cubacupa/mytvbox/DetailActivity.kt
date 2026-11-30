@@ -305,7 +305,8 @@ class DetailActivity : AppCompatActivity() {
                 playBtn.requestFocus()
                 return@launch
             }
-            status.text = "当前站点没有播放源，正在其它站点搜索…"
+            status.text = ""
+            setSearchPlayBtn(false, 0)
             epTitle.text = "选择来源"
             epAdapter.rows.clear()
             epAdapter.notifyDataSetChanged()
@@ -324,11 +325,12 @@ class DetailActivity : AppCompatActivity() {
                 null
             } ?: emptyList()
             if (hits.isEmpty()) {
+                setSearchPlayBtn(true, 0)
                 status.text = "没找到可用的播放源，返回换个站点试试"
                 epTitle.text = "选集"
                 return@launch
             }
-            status.text = "找到 ${epAdapter.rows.size} 个可用来源"
+            setSearchPlayBtn(true, epAdapter.rows.size)
         }
     }
 
@@ -554,6 +556,11 @@ class DetailActivity : AppCompatActivity() {
         playBtn.text = if (lastEp.isNotBlank()) "▶  继续观看 · $lastEp" else "▶  播放"
     }
 
+    /** 全站搜源时没有线路、播放按钮本就播不了，借用按钮显示搜索进度 */
+    private fun setSearchPlayBtn(finished: Boolean, count: Int) {
+        playBtn.text = "${if (finished) "搜索结束" else "搜索中"} · 已找到 $count 个源"
+    }
+
     private fun renderEpisodes() {
         val v = full ?: return
         val line = v.lines.getOrNull(lineIdx) ?: return
@@ -621,7 +628,7 @@ class DetailActivity : AppCompatActivity() {
     /** 当前站点没有源：把全站搜到的来源铺进选集区 */
     private fun showSources(hits: List<SpiderEngine.SourceHit>) {
         epTitle.text = "选择来源"
-        status.text = "找到 ${hits.size} 个可用来源"
+        setSearchPlayBtn(true, hits.size)
         epAdapter.rows.clear()
         hits.forEach { appendSource(it) }
         epAdapter.notifyDataSetChanged()
@@ -633,7 +640,7 @@ class DetailActivity : AppCompatActivity() {
         val label = if (remark.isBlank()) hit.site.name else "${hit.site.name} · $remark"
         epAdapter.rows += EpRow(label) { loadFrom(hit) }
         epAdapter.notifyDataSetChanged()
-        status.text = "找到 ${epAdapter.rows.size} 个可用来源"
+        setSearchPlayBtn(false, epAdapter.rows.size)
     }
 
     private fun loadFrom(hit: SpiderEngine.SourceHit) {

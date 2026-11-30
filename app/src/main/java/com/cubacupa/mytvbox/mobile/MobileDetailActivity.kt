@@ -288,7 +288,8 @@ class MobileDetailActivity : AppCompatActivity() {
             if (result.lines.isEmpty()) {
                 val cfgLocal = cfg
                 if (cfgLocal != null) {
-                    status.text = "当前站点没有播放源，正在其它站点搜索…"
+                    status.text = ""
+                    setSearchPlayBtn(false, 0)
                     epTitle.text = "选择来源"
                     epBox.removeAllViews()
                     val hits = try {
@@ -306,9 +307,10 @@ class MobileDetailActivity : AppCompatActivity() {
                     } ?: emptyList()
                     Trace.i("detail", "搜源命中 ${hits.size} ${hits.map { it.site.key }}")
                     if (hits.isNotEmpty()) {
-                        status.text = "找到 ${hits.size} 个可用来源"
+                        setSearchPlayBtn(true, hits.size)
                         return@launch
                     }
+                    setSearchPlayBtn(true, 0)
                     status.text = "没找到可用的播放源，返回换个站点试试"
                 }
             }
@@ -327,7 +329,7 @@ class MobileDetailActivity : AppCompatActivity() {
     /** 当前站没线路时把全站搜到的同名片铺成来源列表，点一条再取那站的线路 */
     private fun showSources(hits: List<SpiderEngine.SourceHit>) {
         epTitle.text = "选择来源"
-        status.text = "找到 ${hits.size} 个可用来源"
+        setSearchPlayBtn(true, hits.size)
         epBox.removeAllViews()
         hits.forEach { appendSource(it) }
     }
@@ -347,7 +349,7 @@ class MobileDetailActivity : AppCompatActivity() {
             isClickable = true
             setOnClickListener { loadFrom(hit) }
         })
-        status.text = "找到 ${epBox.childCount} 个可用来源"
+        setSearchPlayBtn(false, epBox.childCount)
     }
 
     private fun loadFrom(hit: SpiderEngine.SourceHit) {
@@ -488,6 +490,11 @@ class MobileDetailActivity : AppCompatActivity() {
             movie -> "继续观看"
             else -> "继续观看 · $lastEp"
         }
+    }
+
+    /** 全站搜源时没有线路、播放按钮本就播不了，借用按钮显示搜索进度 */
+    private fun setSearchPlayBtn(finished: Boolean, count: Int) {
+        playBtn.text = "${if (finished) "搜索结束" else "搜索中"} · 已找到 $count 个源"
     }
 
     /** 点主按钮：看过的最后一集就在当前线路里就从它接着看 */
