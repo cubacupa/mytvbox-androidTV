@@ -58,6 +58,8 @@ class MobilePlayerActivity : AppCompatActivity() {
     private var controllerVisible = false
     /** 用户主动唤出过控制条才用长超时；刚进播放页没人要操作，尽快收起 */
     private var controlsTouched = false
+    /** 横向拖动起手时的播放位置，整段手势都以它为基准算目标位置 */
+    private var seekAnchorPos = C.TIME_UNSET
     private var gen = 0
     /** 已经就「限速卡顿」提示过的代次，切集重新算 */
     private var stuck115Gen = -1
@@ -245,7 +247,10 @@ class MobilePlayerActivity : AppCompatActivity() {
 
         val gesture = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             /** 必须吃下 DOWN，否则事件交给 PlayerView、单击判定不会走到这里 */
-            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onDown(e: MotionEvent): Boolean {
+                seekAnchorPos = C.TIME_UNSET
+                return true
+            }
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 if (controllerVisible) playerView.hideController() else {
                     controlsTouched = true
@@ -264,10 +269,16 @@ class MobilePlayerActivity : AppCompatActivity() {
                 val totalX = e2.x - e1.x
                 val totalY = e2.y - e1.y
                 if (kotlin.math.abs(totalX) > kotlin.math.abs(totalY) * 1.4f) {
+                    val p = player ?: return true
+                    if (p.duration == C.TIME_UNSET) return true
                     val threshold = MUi.dp(this@MobilePlayerActivity, 40).toFloat()
                     if (kotlin.math.abs(totalX) <= threshold) return true
+                    // 整段手势共用起手位置：totalX 是从按下算的累计位移，
+                    // 每次回调都往当前位置上叠加会越拖越离谱
+                    if (seekAnchorPos == C.TIME_UNSET) seekAnchorPos = p.currentPosition
+                    // 向右拖 = 快进，和常见播放器一致
                     val effective = totalX - Math.signum(totalX) * threshold
-                    seekBy((-effective / 12).toLong() * 1000)
+                    seekTo(seekAnchorPos + (effective / 12).toLong() * 1000, seekAnchorPos)
                 } else if (e1.x < half) {
                     // GestureDetector 的 dy = 上次 y - 当前 y，上滑为正 → 调亮
                     brightness(dy / 400f)
@@ -605,12 +616,15 @@ class MobilePlayerActivity : AppCompatActivity() {
     private fun epBadge(): String =
         if (eps.size > 1 && epIdx in eps.indices) "  第 ${epIdx + 1}/${eps.size} 集" else ""
 
-    private fun seekBy(deltaMs: Long) {
+    /** 拖动手势用：目标位置是绝对值，from 是起手位置，用来算快进/快退多少 */
+    private fun seekTo(targetMs: Long, from: Long) {
         val p = player ?: return
         if (p.duration == C.TIME_UNSET) return
-        val target = (p.currentPosition + deltaMs).coerceIn(0, p.duration)
+        val target = targetMs.coerceIn(0, p.duration)
+        val delta = target - from
+        if (kotlin.math.abs(delta) < 500) return
         p.seekTo(target)
-        showHint("${if (deltaMs > 0) "快进" else "快退"} ${kotlin.math.abs(deltaMs) / 1000} 秒 · ${fmt(target)}")
+        showHint("${if (delta > 0) "快进" else "快退"} ${kotlin.math.abs(delta) / 1000} 秒 · ${fmt(target)}")
     }
 
     private fun brightness(delta: Float) {
