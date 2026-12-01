@@ -280,11 +280,15 @@ class PlayerActivity : AppCompatActivity() {
             },
         )
 
+        // 提示条贴底、压在进度条上方：控制条中间那排按钮（上一集/快退/播放/快进/下一集）
+        // 正好也在屏幕正中，提示放中心会把它整排盖住
         hintView = TextView(this).apply {
             textSize = 16f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             setBackgroundColor(resources.getColor(R.color.player_hint_bg_color, theme))
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            maxWidth = resources.displayMetrics.widthPixels - dp(160)
             visibility = View.GONE
         }
         root.addView(
@@ -292,8 +296,8 @@ class PlayerActivity : AppCompatActivity() {
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER,
-            ),
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply { bottomMargin = dp(104) },
         )
 
         clockTick.run()
