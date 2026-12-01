@@ -19,6 +19,7 @@ import coil.load
 import com.cubacupa.mytvbox.DoubanStore
 import com.cubacupa.mytvbox.EpNames
 import com.cubacupa.mytvbox.NetDiskEpisodes
+import com.cubacupa.mytvbox.NetDiskLogin
 import com.cubacupa.mytvbox.NetDiskResolver
 import com.cubacupa.mytvbox.NetUrl
 import com.cubacupa.mytvbox.PlayLauncher
@@ -59,6 +60,10 @@ class MobileDetailActivity : AppCompatActivity() {
     private lateinit var epTitle: TextView
     private lateinit var epBox: LinearLayout
     private lateinit var poster: ImageView
+    /** 当前线路要登录的网盘（非空时播放按钮已换成登录入口） */
+    private var loginDisk: NetDiskLogin.Disk? = null
+    /** status 上那句登录提示是我们写的，登录后要负责清掉 */
+    private var loginTipShown = false
 
     companion object {
         private var pending: Triple<Site, Vod, TvConfig?>? = null
@@ -311,7 +316,10 @@ class MobileDetailActivity : AppCompatActivity() {
                         return@launch
                     }
                     setSearchPlayBtn(true, 0)
-                    status.text = "没找到可用的播放源，返回换个站点试试"
+                    status.text = if (SpiderEngine.initFailed())
+                        "站点组件没初始化成功，重启 App 再试"
+                    else
+                        "没找到可用的播放源，返回换个站点试试"
                 }
             }
             full = result
@@ -424,6 +432,7 @@ class MobileDetailActivity : AppCompatActivity() {
                 lineIdx = i
                 renderLines(v)
                 renderEps()
+                updatePlayBtn()
             }.apply { tag = LINE_CHIP_TAG }
             lineBox.addView(chip)
         }
@@ -483,6 +492,25 @@ class MobileDetailActivity : AppCompatActivity() {
 
     private fun updatePlayBtn() {
         val line = (full ?: vod)?.lines?.getOrNull(lineIdx)
+        // 当前线路是网盘分享链、对应网盘还没登录：播放按钮直接变成登录入口
+        val need = line?.let {
+            NetDiskResolver.needLoginFor(it) { key ->
+                NetDiskLogin.diskOf(key)?.let { d -> NetDiskLogin.isLoggedIn(this, d) } ?: true
+            }
+        }
+        loginDisk = need
+        if (need != null) {
+            playBtn.text = "登录 ${need.name}"
+            status.text = "用手机扫描二维码登录 ${need.name}"
+            status.setTextColor(MUi.color(this, R.color.m_accent))
+            loginTipShown = true
+            return
+        }
+        if (loginTipShown) {
+            status.text = ""
+            loginTipShown = false
+        }
+        status.setTextColor(MUi.color(this, R.color.m_text_3))
         // 电影/备用源只有一个正片，别再拼「· 第1集」这种旧记录里的集名
         val movie = line != null && EpNames.isMovie(line)
         playBtn.text = when {
@@ -499,6 +527,8 @@ class MobileDetailActivity : AppCompatActivity() {
 
     /** 点主按钮：看过的最后一集就在当前线路里就从它接着看 */
     private fun continuePlay() {
+        // 需要登录时这颗按钮就是登录入口，别再去解析（必然失败）
+        loginDisk?.let { NetLoginActivity.open(this, it.key); return }
         val v = full ?: vod ?: return
         val line = v.lines.getOrNull(lineIdx) ?: return
         val names = EpNames.of(line)
@@ -509,6 +539,8 @@ class MobileDetailActivity : AppCompatActivity() {
     private fun play(i: Int) {
         val v = full ?: vod ?: return
         val s = site ?: return
+        // 选集和主按钮两条路都先过登录检查，免得点下去白屏
+        loginDisk?.let { NetLoginActivity.open(this, it.key); return }
         val line = v.lines.getOrNull(lineIdx) ?: return
         val url = EpNames.urls(line).getOrNull(i) ?: return
         val names = EpNames.of(line)

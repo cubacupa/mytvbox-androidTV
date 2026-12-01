@@ -3,6 +3,8 @@ package com.cubacupa.mytvbox.mobile
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.widget.EditText
@@ -16,11 +18,15 @@ import com.cubacupa.mytvbox.BuiltinDefault
 import com.cubacupa.mytvbox.ConfigRepository
 import com.cubacupa.mytvbox.KazumiStore
 import com.cubacupa.mytvbox.LiveApi
-import com.cubacupa.mytvbox.MySitesStore
 import com.cubacupa.mytvbox.R
 import kotlinx.coroutines.launch
 
-/** 手机设置页：点播接口 / 体检 / 直播源 / 豆瓣 / Kazumi 规则 */
+/**
+ * 手机设置页：主题 / 点播源 / 直播源 + 四个长列表入口。
+ *
+ * 站点列表动辄上百条，铺在首页会把下面几个入口推到很远，所以列表全部挪进
+ * [MobileSettingsListActivity]，首页只留一行入口。
+ */
 class MobileSettingsActivity : AppCompatActivity() {
 
     private lateinit var scroll: NestedScrollView
@@ -32,11 +38,10 @@ class MobileSettingsActivity : AppCompatActivity() {
     private lateinit var liveName: EditText
     private lateinit var liveStatus: TextView
     private lateinit var themeBox: LinearLayout
-    private lateinit var savedBox: LinearLayout
-    private lateinit var sitesBox: LinearLayout
-    private lateinit var ruleBox: LinearLayout
-    private lateinit var netDiskBox: LinearLayout
-    private var importing = false
+    private lateinit var savedSum: TextView
+    private lateinit var sitesSum: TextView
+    private lateinit var netDiskSum: TextView
+    private lateinit var ruleSum: TextView
 
     companion object {
         fun open(ctx: Context) = ctx.startActivity(Intent(ctx, MobileSettingsActivity::class.java))
@@ -52,14 +57,9 @@ class MobileSettingsActivity : AppCompatActivity() {
         scroll.addView(body)
         setContentView(scroll)
         body.addView(MUi.header(this, "设置", back = { finish() }))
-        addThemeBlock()
+        addEntryCard()
         addConfigBlock()
         addLiveBlock()
-        addSavedBlock()
-        addSitesBlock()
-        addNetDiskBlock()
-        addRuleBlock()
-        renderRules()
     }
 
     override fun onResume() {
@@ -70,9 +70,15 @@ class MobileSettingsActivity : AppCompatActivity() {
             cfgName.setText(ConfigRepository.getConfigName(this))
         }
         refreshLiveStatus()
-        renderSaved()
-        renderSites()
-        if (::netDiskBox.isInitialized) renderNetDisks()
+        refreshSummaries()
+    }
+
+    /** 首页四行入口的副标题，从二级页回来要跟着变 */
+    private fun refreshSummaries() {
+        if (::savedSum.isInitialized) savedSum.text = savedSummary()
+        if (::sitesSum.isInitialized) sitesSum.text = sitesSummary()
+        if (::netDiskSum.isInitialized) netDiskSum.text = netDiskSummary()
+        if (::ruleSum.isInitialized) ruleSum.text = ruleSummary()
     }
 
     private fun section(title: String): LinearLayout {
@@ -92,28 +98,136 @@ class MobileSettingsActivity : AppCompatActivity() {
         return box
     }
 
-    private fun addThemeBlock() {
-        themeBox = section("主题")
-        body.addView(themeBox)
+    // ---------- 主题 + 四个入口：全部一行，标题在左、状态在右 ----------
+
+    private fun addEntryCard() {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply {
+                setMargins(MUi.dp(this@MobileSettingsActivity, 14), MUi.dp(this@MobileSettingsActivity, 12),
+                    MUi.dp(this@MobileSettingsActivity, 14), 0)
+            }
+            background = MUi.round(this@MobileSettingsActivity,
+                MUi.color(this@MobileSettingsActivity, R.color.m_surface), 14)
+            setPadding(0, MUi.dp(this@MobileSettingsActivity, 2), 0, MUi.dp(this@MobileSettingsActivity, 2))
+        }
+        body.addView(card)
+
+        // 主题：右边是三个小胶囊，点一下直接换
+        themeBox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+        addRow(card, "主题", themeBox, clickable = false, onClick = null)
         renderTheme()
+
+        savedSum = textRow(card, "已保存接口", savedSummary()) {
+            MobileSettingsListActivity.open(this, MobileSettingsListActivity.SAVED)
+        }
+        sitesSum = textRow(card, "站点列表", sitesSummary()) {
+            MobileSettingsListActivity.open(this, MobileSettingsListActivity.SITES)
+        }
+        netDiskSum = textRow(card, "网盘登录", netDiskSummary()) {
+            MobileSettingsListActivity.open(this, MobileSettingsListActivity.NETDISK)
+        }
+        ruleSum = textRow(card, "Kazumi 规则", ruleSummary()) {
+            MobileSettingsListActivity.open(this, MobileSettingsListActivity.RULES)
+        }
+    }
+
+    /** 右侧灰字 + ›，长度不够就省略，别把左边的标题挤没了 */
+    private fun valueText(value: String): TextView = MUi.text(this, value, 13f, R.color.m_text_2).apply {
+        isSingleLine = true
+        ellipsize = android.text.TextUtils.TruncateAt.END
+        gravity = Gravity.END
+    }
+
+    /**
+     * 一行：左边标题，右边任意视图（文字 / 胶囊 / ›）。
+     */
+    private fun addRow(
+        card: LinearLayout,
+        title: String,
+        right: View,
+        clickable: Boolean = true,
+        onClick: (() -> Unit)?,
+    ) {
+        if (card.childCount > 0) {
+            card.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, 1).apply {
+                    marginStart = MUi.dp(this@MobileSettingsActivity, 16)
+                }
+                setBackgroundColor(MUi.color(this@MobileSettingsActivity, R.color.m_line))
+            })
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.dp(this@MobileSettingsActivity, 50))
+            setPadding(MUi.dp(this@MobileSettingsActivity, 16), 0,
+                MUi.dp(this@MobileSettingsActivity, 10), 0)
+            if (clickable) {
+                isClickable = true
+                setOnClickListener { onClick?.invoke() }
+            }
+        }
+        row.addView(MUi.text(this, title, 15f, R.color.m_text).apply {
+            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP)
+        })
+        val holder = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f).apply {
+                marginStart = MUi.dp(this@MobileSettingsActivity, 10)
+            }
+        }
+        holder.addView(right, LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP))
+        if (clickable) {
+            holder.addView(MUi.text(this, "›", 20f, R.color.m_text_3).apply {
+                setPadding(MUi.dp(this@MobileSettingsActivity, 8), 0, 0, 0)
+            })
+        }
+        row.addView(holder)
+        card.addView(row)
+    }
+
+    /** 一行「标题 + 右侧说明 + ›」，返回右侧那行说明，方便回来刷新 */
+    private fun textRow(card: LinearLayout, title: String, value: String, onClick: () -> Unit): TextView {
+        val v = valueText(value)
+        addRow(card, title, v, clickable = true, onClick = onClick)
+        return v
     }
 
     private fun renderTheme() {
-        themeBox.findViewWithTag<LinearLayout>("theme_row")?.let { themeBox.removeView(it) }
+        themeBox.removeAllViews()
         val cur = MobileTheme.mode(this)
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            tag = "theme_row"
-        }
         listOf(
             MobileTheme.LIGHT to "浅色",
             MobileTheme.DARK to "深色",
             MobileTheme.SYSTEM to "跟随系统",
         ).forEach { (m, label) ->
-            row.addView(chip(label, active = m == cur) { switchTheme(m) })
+            themeBox.addView(themeChip(label, active = m == cur) { switchTheme(m) })
         }
-        themeBox.addView(row)
     }
+
+    private fun themeChip(label: String, active: Boolean, onClick: () -> Unit): TextView =
+        MUi.text(this, label, 12f, R.color.m_text_2, bold = active).apply {
+            setTextColor(MUi.color(this@MobileSettingsActivity,
+                if (active) R.color.m_accent else R.color.m_text_3))
+            gravity = Gravity.CENTER
+            setPadding(MUi.dp(this@MobileSettingsActivity, 9), 0, MUi.dp(this@MobileSettingsActivity, 9), 0)
+            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.dp(this@MobileSettingsActivity, 28)).apply {
+                marginStart = MUi.dp(this@MobileSettingsActivity, 4)
+            }
+            background = MUi.round(this@MobileSettingsActivity,
+                MUi.color(this@MobileSettingsActivity,
+                    if (active) R.color.m_accent_soft else R.color.m_surface_2),
+                14,
+                MUi.color(this@MobileSettingsActivity,
+                    if (active) R.color.m_accent else R.color.m_line))
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
 
     /** 换主题只改 night mode，配色是另一套同名资源，重建后自动生效 */
     private fun switchTheme(m: String) {
@@ -122,6 +236,8 @@ class MobileSettingsActivity : AppCompatActivity() {
         renderTheme()
         recreate()
     }
+
+    // ---------- 表单小件 ----------
 
     private fun field(hint: String, value: String): EditText = EditText(this).apply {
         this.hint = hint
@@ -153,7 +269,35 @@ class MobileSettingsActivity : AppCompatActivity() {
         row.addView(name)
         row.addView(url)
         box.addView(row)
+        bindAutoName(url, name, nameValue)
         return name to url
+    }
+
+    /**
+     * 输入网址就跟着填名字：有汉字用汉字（`.../王二小.json` → 王二小），
+     * 没有就用文件名（`.../fty.json` → fty）。
+     * 用户手改过名字就不再覆盖，只在名字还空着或还是上次自动填的值时才跟。
+     */
+    private fun bindAutoName(url: EditText, name: EditText, initialName: String) {
+        var lastAuto = initialName.trim()
+        var programmatic = false
+        url.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun afterTextChanged(s: Editable?) {
+                if (programmatic) return
+                val u = s?.toString()?.trim().orEmpty()
+                val typed = name.text.toString().trim()
+                if (typed.isNotEmpty() && typed != lastAuto) return
+                val auto = if (u.isBlank()) "" else ConfigRepository.labelOf(u)
+                if (auto == typed) return
+                lastAuto = auto
+                programmatic = true
+                name.setText(auto)
+                name.setSelection(auto.length)
+                programmatic = false
+            }
+        })
     }
 
     private fun action(label: String, onClick: () -> Unit): TextView = MUi.text(this, label, 14f, R.color.m_on_accent).apply {
@@ -167,8 +311,25 @@ class MobileSettingsActivity : AppCompatActivity() {
         setOnClickListener { onClick() }
     }
 
+    /** 次级按钮：清空这种不该比「保存」更抢眼 */
+    private fun ghost(label: String, danger: Boolean = false, onClick: () -> Unit): TextView =
+        MUi.text(this, label, 14f, if (danger) R.color.m_danger else R.color.m_text_2).apply {
+            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.dp(this@MobileSettingsActivity, 40)).apply {
+                topMargin = MUi.dp(this@MobileSettingsActivity, 10)
+                marginStart = MUi.dp(this@MobileSettingsActivity, 10)
+            }
+            gravity = Gravity.CENTER
+            setPadding(MUi.dp(this@MobileSettingsActivity, 16), 0, MUi.dp(this@MobileSettingsActivity, 16), 0)
+            background = MUi.round(this@MobileSettingsActivity,
+                MUi.color(this@MobileSettingsActivity, R.color.m_surface_2), 20)
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+
+    // ---------- 点播源 ----------
+
     private fun addConfigBlock() {
-        val box = section("点播接口")
+        val box = section("点播源")
         val (cfgN, cfgU) = sourceRow(box, "源名", ConfigRepository.getConfigName(this),
             "接口地址（JSON 订阅）", ConfigRepository.getConfigUrl(this))
         cfgName = cfgN
@@ -181,7 +342,7 @@ class MobileSettingsActivity : AppCompatActivity() {
         row.addView(action("保存并加载") {
             val url = cfgUrl.text.toString().trim()
             if (url.isBlank()) { Toast.makeText(this, "请输入地址", Toast.LENGTH_SHORT).show(); return@action }
-            // 换了地址但名字没改，就别把旧接口名带过去，交给域名自动命名
+            // 换了地址但名字没改，就别把旧接口名带过去，交给地址自动命名
             val typed = cfgName.text.toString().trim()
             val old = ConfigRepository.getConfigName(this)
             val name = if (typed == old && url != ConfigRepository.getConfigUrl(this)) "" else typed
@@ -192,12 +353,26 @@ class MobileSettingsActivity : AppCompatActivity() {
                 val r = ConfigRepository.load(this@MobileSettingsActivity)
                 cfgStatus.text = if (r.isSuccess) "已加载 ${TvConfigParseCount(r.getOrThrow().second)} 个站点"
                 else "加载失败：${r.exceptionOrNull()?.message}"
-                renderSaved()
-                renderSites()
+                refreshSummaries()
             }
         })
+        row.addView(ghost("清空", danger = true) { clearConfig() })
         box.addView(row)
         body.addView(box)
+    }
+
+    /** 点播源不能真的空着，清空就是回到内置 Default */
+    private fun clearConfig() {
+        ConfigRepository.saveConfigUrl(this, BuiltinDefault.URL, BuiltinDefault.NAME)
+        cfgUrl.setText(ConfigRepository.getConfigUrl(this))
+        cfgName.setText(ConfigRepository.getConfigName(this))
+        cfgStatus.text = "正在加载…"
+        lifecycleScope.launch {
+            ConfigRepository.load(this@MobileSettingsActivity)
+            cfgStatus.text = configStatusText()
+            refreshSummaries()
+        }
+        Toast.makeText(this, "已清空，切回 Default", Toast.LENGTH_SHORT).show()
     }
 
     private fun configStatusText(): String =
@@ -206,6 +381,8 @@ class MobileSettingsActivity : AppCompatActivity() {
     private fun TvConfigParseCount(json: String): Int = try {
         com.cubacupa.mytvbox.TvConfig.parse(json).sites.size
     } catch (_: Throwable) { 0 }
+
+    // ---------- 直播源 ----------
 
     private fun addLiveBlock() {
         val box = section("直播源")
@@ -231,27 +408,21 @@ class MobileSettingsActivity : AppCompatActivity() {
                     ConfigRepository.clearLiveFrom(this@MobileSettingsActivity)
                     ConfigRepository.saveLiveUrl(this@MobileSettingsActivity, url, liveName.text.toString().trim())
                     liveStatus.text = "当前：${ConfigRepository.getLiveName(this@MobileSettingsActivity)} · 可用"
-                    renderSaved()
+                    refreshSummaries()
                 }
             }
         })
-        val follow = MUi.text(this, "跟随点播源", 14f, R.color.m_accent).apply {
-            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.dp(this@MobileSettingsActivity, 40)).apply {
-                topMargin = MUi.dp(this@MobileSettingsActivity, 10); marginStart = MUi.dp(this@MobileSettingsActivity, 10)
-            }
-            gravity = Gravity.CENTER; isClickable = true
-            setOnClickListener {
-                ConfigRepository.clearLiveUrl(this@MobileSettingsActivity)
-                liveUrl.setText(ConfigRepository.getLiveUrl(this@MobileSettingsActivity))
-                liveName.setText(ConfigRepository.getLiveName(this@MobileSettingsActivity))
-                refreshLiveStatus()
-                renderSaved()
-                Toast.makeText(this@MobileSettingsActivity, "已跟随点播源", Toast.LENGTH_SHORT).show()
-            }
-        }
-        row.addView(follow)
+        row.addView(ghost("清空", danger = true) { clearLive() })
         box.addView(row)
         body.addView(box)
+    }
+
+    /** 直播源清空后就是「跟随点播源」，不是没有直播 */
+    private fun clearLive() {
+        ConfigRepository.clearLiveUrl(this)
+        refreshLiveStatus()
+        refreshSummaries()
+        Toast.makeText(this, "已清空，改为跟随点播源", Toast.LENGTH_SHORT).show()
     }
 
     private fun liveStatusText(): String {
@@ -265,12 +436,6 @@ class MobileSettingsActivity : AppCompatActivity() {
         return "当前：$name" + if (fromCfg) "（跟随点播源）" else ""
     }
 
-    /** 原 TVBox 配置里的 lives 常指向手机本地代理，盒子上不可达 */
-    private fun isLocalAddr(url: String): Boolean {
-        val u = url.lowercase()
-        return u.contains("127.0.0.1") || u.contains("localhost") || u.contains("0.0.0.0")
-    }
-
     private fun refreshLiveStatus() {
         if (::liveStatus.isInitialized) {
             liveStatus.text = liveStatusText()
@@ -279,352 +444,26 @@ class MobileSettingsActivity : AppCompatActivity() {
         }
     }
 
-    /** 豆瓣 + 网盘登录：App 级，一次登录换源通用 */
-    private fun addNetDiskBlock() {
-        netDiskBox = section("豆瓣和网盘登录")
-        netDiskBox.addView(MUi.text(this,
-            "扫码登录一次，各站共用；换接口不用重新登录",
-            12f, R.color.m_text_3).apply {
-            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply {
-                bottomMargin = MUi.dp(this@MobileSettingsActivity, 8)
-            }
-        })
-        body.addView(netDiskBox)
-        renderNetDisks()
+    // ---------- 摘要文案 ----------
+
+    private fun savedSummary(): String {
+        val n = ConfigRepository.saved(this).size
+        return "$n 个 · 当前 ${ConfigRepository.getConfigName(this)}"
     }
 
-    private fun renderNetDisks() {
-        if (!::netDiskBox.isInitialized) return
-        netDiskBox.findViewWithTag<LinearLayout>("netdisk_list")?.let { netDiskBox.removeView(it) }
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            tag = "netdisk_list"
-            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP)
-        }
-        for (d in NetLoginActivity.ALL_DISKS) {
-            val on = NetLoginActivity.isLogged(this, d)
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply { topMargin = MUi.dp(this@MobileSettingsActivity, 6) }
-                setPadding(MUi.dp(this@MobileSettingsActivity, 10), MUi.dp(this@MobileSettingsActivity, 7),
-                    MUi.dp(this@MobileSettingsActivity, 8), MUi.dp(this@MobileSettingsActivity, 7))
-                background = MUi.round(this@MobileSettingsActivity,
-                    MUi.color(this@MobileSettingsActivity, R.color.m_surface_2), 10)
-                isClickable = true
-                setOnClickListener { NetLoginActivity.open(this@MobileSettingsActivity, d.key) }
-            }
-            val col = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
-            }
-            col.addView(MUi.text(this, d.name, 13f, R.color.m_text, bold = on))
-            col.addView(MUi.text(this, if (on) "已登录" else "未登录", 11f,
-                if (on) R.color.m_accent else R.color.m_text_3))
-            row.addView(col)
-            row.addView(MUi.text(this, if (on) "管理" else "登录", 12f, R.color.m_accent).apply {
-                gravity = Gravity.CENTER
-                setPadding(MUi.dp(this@MobileSettingsActivity, 12), 0, MUi.dp(this@MobileSettingsActivity, 4), 0)
-            })
-            list.addView(row)
-        }
-        netDiskBox.addView(list)
+    private fun sitesSummary(): String {
+        val n = ConfigRepository.cachedConfig(this)?.sites?.size ?: 0
+        return if (n == 0) "当前配置里没有站点" else "$n 个站点"
     }
 
-    private fun addRuleBlock() {
-        val box = section("Kazumi 规则")
-        val input = field("粘贴规则 JSON 或订阅地址", "")
-        box.addView(input)
-        val importBtn = action("导入规则") {}.apply {
-            setOnClickListener {
-                if (importing) return@setOnClickListener
-                val raw = input.text.toString().trim()
-                if (raw.isBlank()) {
-                    Toast.makeText(this@MobileSettingsActivity, "请输入规则", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                // 下载要几秒，先把按钮锁住并显示进度，避免以为没反应反复点
-                importing = true
-                text = "正在导入…"
-                alpha = 0.55f
-                lifecycleScope.launch {
-                    val r = runCatching { KazumiStore.import(this@MobileSettingsActivity, raw) }
-                    importing = false
-                    text = "导入规则"
-                    alpha = 1f
-                    val msg = r.fold({ "规则已导入" }, { "导入失败：${it.message}" })
-                    Toast.makeText(this@MobileSettingsActivity, msg, Toast.LENGTH_SHORT).show()
-                    renderRules()
-                }
-            }
-        }
-        box.addView(importBtn)
-        ruleBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply { topMargin = MUi.dp(this@MobileSettingsActivity, 10) }
-        }
-        box.addView(ruleBox)
-        body.addView(box)
+    private fun netDiskSummary(): String {
+        val all = NetLoginActivity.ALL_DISKS
+        val on = all.count { NetLoginActivity.isLogged(this, it) }
+        return "$on/${all.size} 已登录"
     }
 
-    private fun renderRules() {
-        ruleBox.removeAllViews()
-        val rules = KazumiStore.list(this)
-        if (rules.isEmpty()) {
-            ruleBox.addView(MUi.text(this, "还没有规则", 12f, R.color.m_text_3))
-            return
-        }
-        rules.forEach { r ->
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.dp(this@MobileSettingsActivity, 38))
-            }
-            row.addView(MUi.text(this, r.name, 13f, R.color.m_text).apply {
-                layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
-            })
-            row.addView(MUi.text(this, "删除", 12f, R.color.m_danger).apply {
-                isClickable = true
-                setOnClickListener {
-                    KazumiStore.remove(this@MobileSettingsActivity, r.key)
-                    renderRules()
-                }
-            })
-            ruleBox.addView(row)
-        }
-    }
-
-    /** 当前配置的站点列表：已在 Default 里的给「删除」，不在的给「收录」 */
-    private fun addSitesBlock() {
-        sitesBox = section("站点列表")
-        sitesBox.addView(MUi.text(this, "属于 Default 的可以删除，不属于的点「收录」加进 Default",
-            12f, R.color.m_text_3).apply {
-            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply {
-                bottomMargin = MUi.dp(this@MobileSettingsActivity, 4)
-            }
-        })
-        body.addView(sitesBox)
-        renderSites()
-    }
-
-    private fun renderSites() {
-        if (!::sitesBox.isInitialized) return
-        sitesBox.findViewWithTag<LinearLayout>("site_list")?.let { sitesBox.removeView(it) }
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            tag = "site_list"
-            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP)
-        }
-        val sites = ConfigRepository.cachedConfig(this)?.sites.orEmpty()
-        if (sites.isEmpty()) {
-            list.addView(MUi.text(this, "当前配置里没有站点", 12f, R.color.m_text_3))
-            sitesBox.addView(list)
-            return
-        }
-        // 两个清单先取一次，111 个站点别逐行读 prefs
-        val removedIds = MySitesStore.removed(this).toSet()
-        val collectedIds = MySitesStore.collected(this).map { MySitesStore.siteId(it) }.toSet()
-        sites.forEach { s ->
-            val inDefault = if (MySitesStore.isBuiltin(s.api)) {
-                MySitesStore.normApi(s.api) !in removedIds
-            } else {
-                MySitesStore.siteId(s) in collectedIds
-            }
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply {
-                    topMargin = MUi.dp(this@MobileSettingsActivity, 6)
-                }
-                setPadding(MUi.dp(this@MobileSettingsActivity, 10), MUi.dp(this@MobileSettingsActivity, 7),
-                    MUi.dp(this@MobileSettingsActivity, 8), MUi.dp(this@MobileSettingsActivity, 7))
-                background = MUi.round(
-                    this@MobileSettingsActivity,
-                    MUi.color(this@MobileSettingsActivity, R.color.m_surface_2), 10,
-                )
-            }
-            val col = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
-            }
-            col.addView(MUi.text(this, s.name, 13f, R.color.m_text).apply {
-                isSingleLine = true
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            col.addView(MUi.text(this, s.api, 10f, R.color.m_text_3).apply {
-                isSingleLine = true
-                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-            })
-            row.addView(col)
-            if (inDefault) {
-                row.addView(chip("删除", false, danger = true) {
-                    val msg = MySitesStore.removeSite(this@MobileSettingsActivity, s)
-                    Toast.makeText(this@MobileSettingsActivity, msg, Toast.LENGTH_SHORT).show()
-                    renderSites()
-                    renderSaved()
-                })
-            } else {
-                row.addView(chip("收录", true) {
-                    val msg = MySitesStore.addToDefault(this@MobileSettingsActivity, s)
-                    Toast.makeText(this@MobileSettingsActivity, msg, Toast.LENGTH_SHORT).show()
-                    renderSites()
-                    renderSaved()
-                })
-            }
-            list.addView(row)
-        }
-        sitesBox.addView(list)
-        // 删/收了站点，上面那行站点数也跟着变；正在加载时别抢状态
-        if (::cfgStatus.isInitialized && !cfgStatus.text.toString().startsWith("正在")) {
-            cfgStatus.text = configStatusText()
-        }
-    }
-
-    /** 已保存的接口：每行带 点播 / 直播 / 删除，点哪个就把对应的当前源切过去 */
-    private fun addSavedBlock() {
-        savedBox = section("已保存接口")
-        savedBox.addView(MUi.text(this,
-            "「点播」设为当前点播源，「直播」设为当前直播源；一个接口里有多个直播站点时，直播页右上角会全部列出来",
-            12f, R.color.m_text_3).apply {
-            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply {
-                bottomMargin = MUi.dp(this@MobileSettingsActivity, 4)
-            }
-        })
-        body.addView(savedBox)
-        renderSaved()
-    }
-
-    private fun chip(label: String, active: Boolean, danger: Boolean = false, onClick: () -> Unit): TextView {
-        val fg = when {
-            danger -> MUi.color(this, R.color.m_danger)
-            active -> MUi.color(this, R.color.m_accent)
-            else -> MUi.color(this, R.color.m_text_2)
-        }
-        return MUi.text(this, label, 12f, R.color.m_text_2, bold = active).apply {
-            setTextColor(fg)
-            gravity = Gravity.CENTER
-            setPadding(MUi.dp(this@MobileSettingsActivity, 11), 0, MUi.dp(this@MobileSettingsActivity, 11), 0)
-            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.dp(this@MobileSettingsActivity, 30)).apply {
-                marginStart = MUi.dp(this@MobileSettingsActivity, 6)
-            }
-            background = MUi.round(
-                this@MobileSettingsActivity,
-                MUi.color(this@MobileSettingsActivity, if (active) R.color.m_accent_soft else R.color.m_surface),
-                15,
-                MUi.color(this@MobileSettingsActivity, if (active) R.color.m_accent else R.color.m_line),
-            )
-            isClickable = true
-            setOnClickListener { onClick() }
-        }
-    }
-
-    private fun renderSaved() {
-        if (!::savedBox.isInitialized) return
-        savedBox.findViewWithTag<LinearLayout>("saved_list")?.let { savedBox.removeView(it) }
-        val list = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            tag = "saved_list"
-            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP)
-        }
-        val curCfg = ConfigRepository.getConfigUrl(this)
-        val liveFrom = ConfigRepository.getLiveFrom(this)
-        ConfigRepository.saved(this).forEach { s ->
-            val vodActive = s.url == curCfg
-            // 没单独绑接口时直播跟随点播，同一个接口也算「当前直播」
-            val liveActive = if (liveFrom.isNotBlank()) s.url == liveFrom else vodActive
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply {
-                    topMargin = MUi.dp(this@MobileSettingsActivity, 8)
-                }
-                setPadding(MUi.dp(this@MobileSettingsActivity, 10), MUi.dp(this@MobileSettingsActivity, 8),
-                    MUi.dp(this@MobileSettingsActivity, 8), MUi.dp(this@MobileSettingsActivity, 8))
-                background = MUi.round(
-                    this@MobileSettingsActivity,
-                    MUi.color(this@MobileSettingsActivity, R.color.m_surface_2), 10,
-                )
-            }
-            val col = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
-            }
-            col.addView(MUi.text(this, s.name, 14f, R.color.m_text, bold = vodActive || liveActive).apply {
-                isSingleLine = true
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            })
-            col.addView(MUi.text(this, if (s.url.isBlank()) "内置" else s.url, 10f, R.color.m_text_3).apply {
-                isSingleLine = true
-                ellipsize = android.text.TextUtils.TruncateAt.MIDDLE
-            })
-            row.addView(col)
-            row.addView(chip("点播", vodActive) { switchVod(s) })
-            row.addView(chip("直播", liveActive) { switchLive(s) })
-            if (!BuiltinDefault.isBuiltinUrl(s.url)) {
-                row.addView(chip("删除", false, danger = true) { deleteSaved(s) })
-            }
-            list.addView(row)
-        }
-        savedBox.addView(list)
-    }
-
-    private fun switchVod(s: ConfigRepository.Saved) {
-        ConfigRepository.saveConfigUrl(this, s.url, s.name)
-        cfgUrl.setText(s.url)
-        cfgName.setText(s.name)
-        cfgStatus.text = "正在加载…"
-        renderSaved()
-        Toast.makeText(this, "点播源：${s.name}", Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val r = ConfigRepository.load(this@MobileSettingsActivity)
-            cfgStatus.text = if (r.isSuccess) "已加载 ${TvConfigParseCount(r.getOrThrow().second)} 个站点"
-            else "加载失败：${r.exceptionOrNull()?.message}"
-            refreshLiveStatus()
-            renderSaved()
-            renderSites()
-        }
-    }
-
-    private fun switchLive(s: ConfigRepository.Saved) {
-        Toast.makeText(this, "正在读取该接口的直播源…", Toast.LENGTH_SHORT).show()
-        lifecycleScope.launch {
-            val lives = ConfigRepository.livesOf(this@MobileSettingsActivity, s.url).getOrElse {
-                Toast.makeText(this@MobileSettingsActivity, "读取失败：${it.message}", Toast.LENGTH_SHORT).show()
-                return@launch
-            }.filterNot { isLocalAddr(it.url) }
-            if (lives.isEmpty()) {
-                Toast.makeText(this@MobileSettingsActivity, "该接口没有可用的直播源", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            ConfigRepository.saveLiveFrom(this@MobileSettingsActivity, s.url, s.name, lives)
-            refreshLiveStatus()
-            renderSaved()
-            Toast.makeText(this@MobileSettingsActivity,
-                "直播源：${s.name}（${lives.size} 个站点）", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    private fun deleteSaved(s: ConfigRepository.Saved) {
-        if (BuiltinDefault.isBuiltinUrl(s.url)) return
-        val wasVod = s.url == ConfigRepository.getConfigUrl(this)
-        ConfigRepository.forget(this, s.url)
-        if (wasVod) {
-            // 删掉正在用的接口，回落到 Default，不留空指针
-            ConfigRepository.saveConfigUrl(this, BuiltinDefault.URL, BuiltinDefault.NAME)
-            cfgUrl.setText(BuiltinDefault.URL)
-            cfgName.setText(BuiltinDefault.NAME)
-            lifecycleScope.launch {
-                ConfigRepository.load(this@MobileSettingsActivity)
-                cfgStatus.text = configStatusText()
-                refreshLiveStatus()
-                renderSaved()
-                renderSites()
-            }
-        }
-        cfgStatus.text = configStatusText()
-        refreshLiveStatus()
-        renderSaved()
-        renderSites()
-        Toast.makeText(this, "已删除 ${s.name}", Toast.LENGTH_SHORT).show()
+    private fun ruleSummary(): String {
+        val n = KazumiStore.list(this).size
+        return if (n == 0) "还没有规则" else "$n 条规则"
     }
 }

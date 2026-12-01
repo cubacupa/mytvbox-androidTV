@@ -172,11 +172,34 @@ object ConfigRepository {
 
     data class Saved(val url: String, val name: String, val ts: Long)
 
-    /** 地址给人看的一行名字：优先域名，去掉协议和路径 */
+    /**
+     * 地址给人看的一行名字：取路径最后一段当地名。
+     * `.../王二小.json` → 王二小；`.../fty.json` → fty；没有路径段才退回域名。
+     */
     fun labelOf(url: String): String {
         if (url.isBlank()) return "未配置"
-        val host = url.substringAfter("://", url).substringBefore('/')
+        val noScheme = url.substringAfter("://", url)
+        val path = noScheme.substringBefore('#').substringBefore('?')
+        val host = path.substringBefore('/')
+        val last = decodePathSegment(path.substringAfterLast('/'))
+        // 没有路径段时 last 就是域名，别把域名当文件名再剥一次后缀
+        if (last.isNotBlank() && last != host) {
+            val dot = last.lastIndexOf('.')
+            val stem = if (dot > 0) last.substring(0, dot) else last
+            if (stem.isNotBlank()) return stem
+        }
         return host.ifBlank { url }
+    }
+
+    /** 中文常被百分号编码，先还原——否则「王二小」会变成一串 %E7%8E%8B */
+    private fun decodePathSegment(s: String): String {
+        if (s.isBlank()) return s
+        return try {
+            // 路径里的 + 是字面加号，不是空格，先护住再解码
+            java.net.URLDecoder.decode(s.replace("+", "%2B"), "UTF-8")
+        } catch (_: Throwable) {
+            s
+        }
     }
 
     fun saved(ctx: Context): List<Saved> {

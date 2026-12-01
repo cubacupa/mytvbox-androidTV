@@ -7,6 +7,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -140,16 +141,19 @@ object SpiderEngine {
             )
             loader = cl
 
-            // Init.init(context) — jar 内自包含
-            try {
-                val initClass = cl.loadClass("com.github.catvod.spider.Init")
-                val m = initClass.getMethod("init", Context::class.java)
-                m.invoke(null, ctx.applicationContext)
-                initDone = true
-                Log.i(TAG, "Init.init() 成功")
-            } catch (e: Throwable) {
-                Log.w(TAG, "Init.init 失败（部分站点可忽略）: ${e.rootMessage()}")
+            // Init.init(context) — jar 内自包含。
+            // 它要给 Guard 站起本地代理（9995 / 9968…），偶尔时序没赶上就连不上：
+            // 异常被吞掉之后这批站点整场 0 源，只能重启 App，所以隔一会儿补几次。
+            var ok = initJar(cl, ctx)
+            var wait = 1_200L
+            var tryCount = 0
+            while (!ok && tryCount < 2) {
+                delay(wait)
+                ok = initJar(cl, ctx)
+                wait += 1_300L
+                tryCount++
             }
+            initDone = ok
             spiderCache.clear()
             Result.success(Unit)
         } catch (e: Throwable) {
@@ -160,9 +164,35 @@ object SpiderEngine {
 
     fun isLoaded() = loader != null
 
+    /** 调 jar 里的 Init.init，返回是否成功（Guard 系的本地代理靠它起来） */
+    private fun initJar(cl: dalvik.system.DexClassLoader, ctx: Context): Boolean = try {
+        val initClass = cl.loadClass("com.github.catvod.spider.Init")
+        initClass.getMethod("init", Context::class.java).invoke(null, ctx.applicationContext)
+        Log.i(TAG, "Init.init() 成功")
+        true
+    } catch (e: Throwable) {
+        Log.w(TAG, "Init.init 失败: ${e.rootMessage()}")
+        false
+    }
+
+    /** 没初始化成功时 Guard 系站点会全空，界面据此换个说法 */
+    fun initFailed() = !initDone
+
+    /** 用站点前补初始化，起来了就清缓存重来（调用方已持锁） */
+    private fun ensureInit(cl: dalvik.system.DexClassLoader) {
+        val ctx = appContext ?: return
+        if (initJar(cl, ctx)) {
+            initDone = true
+            spiderCache.clear()
+        }
+    }
+
     @Synchronized
     private fun spider(clazzName: String, extend: String?): Any {
         val cl = loader ?: error("jar 未加载")
+        // 初始化没成功时，这里再补一次：站点是用的时候才真正需要代理，
+        // 补起来就不用让用户重启 App
+        if (!initDone) ensureInit(cl)
         val key = "$clazzName|$extend"
         spiderCache[key]?.let { return it }
         val cls = cl.loadClass("com.github.catvod.spider.$clazzName")

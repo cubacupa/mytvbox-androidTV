@@ -68,6 +68,10 @@ class DetailActivity : AppCompatActivity() {
     private var lastEp = ""
     /** 本次进页真的点过播放，返回时据此把历史集名校正为实际起播的集 */
     private var playedInThisVisit = false
+    /** 当前线路要登录的网盘（非空时播放按钮已换成登录入口） */
+    private var loginDisk: NetDiskLogin.Disk? = null
+    /** status 上那句登录提示是我们写的，登录后要负责清掉 */
+    private var loginTipShown = false
     private lateinit var launcher: PlayLauncher
     private lateinit var epAdapter: EpAdapter
 
@@ -172,7 +176,11 @@ class DetailActivity : AppCompatActivity() {
         val v0 = vod
         renderFavBtn(s0 != null && v0 != null &&
             VodMarkStore.isFav(this, VodMark(s0.key, s0.name, v0)))
-        playBtn.setOnClickListener { playEpisode(defaultEpIdx()) }
+        playBtn.setOnClickListener {
+            // 需要登录时这颗按钮就是登录入口，别再去解析（必然失败）
+            val d = loginDisk
+            if (d != null) TvNetLoginActivity.open(this, d.key) else playEpisode(defaultEpIdx())
+        }
 
         // 列表里带的线路先铺上，detail 回来再刷新
         if (v.hasPlay) {
@@ -326,7 +334,10 @@ class DetailActivity : AppCompatActivity() {
             } ?: emptyList()
             if (hits.isEmpty()) {
                 setSearchPlayBtn(true, 0)
-                status.text = "没找到可用的播放源，返回换个站点试试"
+                status.text = if (SpiderEngine.initFailed())
+                    "站点组件没初始化成功，重启 App 再试"
+                else
+                    "没找到可用的播放源，返回换个站点试试"
                 epTitle.text = "选集"
                 return@launch
             }
@@ -518,6 +529,7 @@ class DetailActivity : AppCompatActivity() {
                 lineIdx = i
                 renderLines(v)
                 renderEpisodes()
+                updatePlayBtn()
             }
             lineRow.addView(tv)
         }
@@ -553,6 +565,26 @@ class DetailActivity : AppCompatActivity() {
     }
 
     private fun updatePlayBtn() {
+        // 当前线路是网盘分享链、对应网盘还没登录：播放按钮点下去必然白屏，
+        // 直接把它换成登录入口，一眼能看出该做什么。
+        val need = (full ?: vod)?.lines?.getOrNull(lineIdx)?.let { line ->
+            NetDiskResolver.needLoginFor(line) { key ->
+                NetDiskLogin.diskOf(key)?.let { NetDiskLogin.isLoggedIn(this, it) } ?: true
+            }
+        }
+        loginDisk = need
+        if (need != null) {
+            playBtn.text = "登录 ${need.name}"
+            status.text = "用手机扫描二维码登录 ${need.name}"
+            status.setTextColor(ContextCompat.getColor(this, R.color.accent_text))
+            loginTipShown = true
+            return
+        }
+        if (loginTipShown) {
+            status.text = ""
+            loginTipShown = false
+        }
+        status.setTextColor(ContextCompat.getColor(this, R.color.text_dim))
         playBtn.text = if (lastEp.isNotBlank()) "▶  继续观看 · $lastEp" else "▶  播放"
     }
 
@@ -587,6 +619,8 @@ class DetailActivity : AppCompatActivity() {
     private fun playEpisode(i: Int) {
         val v = full ?: vod ?: return
         val s = site ?: return
+        // 选集/播放两条路都先过一遍登录检查，免得点下去白屏
+        loginDisk?.let { TvNetLoginActivity.open(this, it.key); return }
         val line = v.lines.getOrNull(lineIdx) ?: return
         val url = EpNames.urls(line).getOrNull(i) ?: return
         val names = EpNames.of(line)

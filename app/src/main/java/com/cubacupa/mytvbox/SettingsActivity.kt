@@ -572,6 +572,9 @@ class SettingsActivity : AppCompatActivity() {
                     Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
                     afterDefaultListChange(btn.tag as String, rowIndex)
                 }
+            } else if (!MySitesStore.canCollect(s)) {
+                // 要配套 jar / 本地代理才跑得起来的站，收进 Default 会跟已有站互相顶掉，不给收录入口
+                btn.visibility = View.GONE
             } else {
                 val has = MySitesStore.siteId(s) in collectedApis
                 btn.text = if (has) "已收录" else "收进Default"

@@ -132,6 +132,19 @@ object MySitesStore {
         persist(ctx, rest + site)
     }
 
+    /**
+     * 能不能收进 Default。
+     *
+     * Guard 系站点（csp_XxxGuard）靠配套的加壳 jar 和本地代理才跑得起来：
+     * Default 只有一个 jar 位，这类站收进去会跟已有的普通站互相顶掉，整批变 0 源。
+     * 所以列表里不给它们收录入口，只在当前接口下切换着看。
+     */
+    fun canCollect(site: Site): Boolean {
+        if (site.type == 4) return false
+        val cls = site.spiderClass ?: return true
+        return !cls.endsWith("Guard", true)
+    }
+
     /** 这个站点现在在不在 Default 里：内置站看移除清单，其它站看收集清单 */
     fun inDefault(ctx: Context, site: Site): Boolean {
         val id = siteId(site)
@@ -149,6 +162,7 @@ object MySitesStore {
             return "已把「${site.name}」放回 Default"
         }
         if (site.type == 4) return "type=4 需要专门的解析引擎，暂时收不了"
+        if (!canCollect(site)) return "这类站点要用配套组件才能跑，收进 Default 也带不起来"
         if (collected(ctx).any { siteId(it) == id }) return "「${site.name}」已经在 Default 里了"
         save(ctx, site)
         val total = BuiltinDefault.activeBuiltinCount(ctx) + collected(ctx).size
@@ -168,6 +182,7 @@ object MySitesStore {
             persist(ctx, collected(ctx).filterNot { siteId(it) == id })
             return "已从 Default 移除「${site.name}」"
         }
+        if (!canCollect(site)) return "这类站点要用配套组件才能跑，收进 Default 也带不起来"
         save(ctx, site)
         val total = BuiltinDefault.activeBuiltinCount(ctx) + collected(ctx).size
         return "已收进 Default「${site.name}」，现在共 $total 个站点"
