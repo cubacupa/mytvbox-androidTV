@@ -41,6 +41,7 @@
         <activity android:name=".SettingsActivity" android:exported="false"
             android:windowSoftInputMode="adjustResize" />
         <activity android:name=".TvNetLoginActivity" android:exported="false" />
+        <activity android:name=".TvSitesActivity" android:exported="false" />
         <activity android:name=".PlayerActivity" android:launchMode="singleTop" android:exported="false" />
         <activity android:name=".LiveActivity" android:exported="false" />
         <activity android:name=".LivePlayerActivity" android:exported="false" />

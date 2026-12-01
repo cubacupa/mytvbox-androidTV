@@ -17,6 +17,7 @@ import com.cubacupa.mytvbox.BuiltinDefault
 import com.cubacupa.mytvbox.ConfigRepository
 import com.cubacupa.mytvbox.KazumiStore
 import com.cubacupa.mytvbox.MySitesStore
+import com.cubacupa.mytvbox.NetDiskLogin
 import com.cubacupa.mytvbox.R
 import kotlinx.coroutines.launch
 
@@ -48,6 +49,10 @@ class MobileSettingsListActivity : AppCompatActivity() {
     private lateinit var body: LinearLayout
     private var kind = SITES
     private var importing = false
+    /** 网盘列表展开的是哪一家；同时只开一家 */
+    private var expanded: String? = null
+    /** 展开中的扫码面板，收起 / 换一家 / 退出页面都要 stop，否则 WebView 与轮询一直挂着 */
+    private var flow: NetLoginFlow? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,9 +60,8 @@ class MobileSettingsListActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.setBackgroundColor(MUi.color(this, R.color.m_bg))
         setContentView(root)
-        // 所有网盘都进同一个登录页，管理入口放标题右边，列表里只显示状态
-        root.addView(MUi.header(this, titleOf(kind), back = { finish() },
-            action = if (kind == NETDISK) "管理" to { NetLoginActivity.open(this) } else null))
+        // 每家网盘自己展开登录，不用再跳一层页面
+        root.addView(MUi.header(this, titleOf(kind), back = { finish() }))
 
         val scroll = NestedScrollView(this)
         body = LinearLayout(this).apply {
@@ -71,11 +75,33 @@ class MobileSettingsListActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (!::body.isInitialized) return
+        // 风琴里有扫码面板在跑（比如刚从网盘 App 切回来）：重绘会把 WebView 一起重建，
+        // 那次确认就落在旧码上白扫了，所以只让它自己再查一次登录态
+        if (kind == NETDISK && flow != null) {
+            flow?.onHostResume()
+            return
+        }
         // 从登录页、切换源回来都要重新画一遍
-        if (::body.isInitialized) render()
+        render()
+    }
+
+    override fun onPause() {
+        flow?.onHostPause()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        flow?.stop()
+        flow = null
+        super.onDestroy()
     }
 
     private fun render() {
+        flow?.let {
+            it.stop()
+            flow = null
+        }
         body.removeAllViews()
         when (kind) {
             SAVED -> renderSaved()
@@ -278,21 +304,81 @@ class MobileSettingsListActivity : AppCompatActivity() {
 
     // ---------- 豆瓣和网盘 ----------
 
+    /** 手风琴：点一行展开登录（或清除），点另一行收起前一条；登录成功自动收起 */
     private fun renderNetDisks() {
-        note("扫码登录一次，各站共用；换接口不用重新登录。点右上角「管理」进登录页")
+        note("点开用对应的 App 扫码，登录后各站共用，换接口不用重登")
         val card = listCard()
         for (d in NetLoginActivity.ALL_DISKS) {
             val on = NetLoginActivity.isLogged(this, d)
-            val row = rowBox()
-            row.addView(MUi.text(this, d.name, 13f, R.color.m_text).apply {
+            val open = expanded == d.key
+            val row = rowBox().apply {
+                isClickable = true
+                setOnClickListener { toggleDisk(d.key) }
+            }
+            row.addView(MUi.text(this, d.name, 13f, R.color.m_text, bold = open).apply {
                 layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
                 isSingleLine = true
             })
             row.addView(MUi.text(this, if (on) "已登录" else "未登录", 12f,
                 if (on) R.color.m_accent else R.color.m_text_3))
+            row.addView(MUi.text(this, if (open) "▾" else "▸", 13f, R.color.m_text_3).apply {
+                setPadding(MUi.dp(this@MobileSettingsListActivity, 8), 0,
+                    MUi.dp(this@MobileSettingsListActivity, 4), 0)
+            })
             card.addView(row)
+            if (open) card.addView(diskPanel(d, on))
         }
         body.addView(card)
+    }
+
+    private fun toggleDisk(key: String) {
+        expanded = if (expanded == key) null else key
+        render()
+    }
+
+    /** 已登录只给「清除登录」，未登录才嵌扫码面板 */
+    private fun diskPanel(d: NetDiskLogin.Disk, logged: Boolean): View {
+        val pad = MUi.dp(this, 10)
+        if (logged) {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(pad, MUi.dp(this@MobileSettingsListActivity, 4), pad,
+                    MUi.dp(this@MobileSettingsListActivity, 8))
+            }
+            box.addView(MUi.text(this, "播放网盘分享链时会自动使用当前登录态", 11.5f, R.color.m_text_3))
+            box.addView(MUi.text(this, "清除登录", 12.5f, R.color.m_danger).apply {
+                layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.dp(this@MobileSettingsListActivity, 34)).apply {
+                    topMargin = MUi.dp(this@MobileSettingsListActivity, 8)
+                }
+                gravity = Gravity.CENTER
+                setPadding(MUi.dp(this@MobileSettingsListActivity, 16), 0,
+                    MUi.dp(this@MobileSettingsListActivity, 16), 0)
+                background = MUi.round(this@MobileSettingsListActivity,
+                    MUi.color(this@MobileSettingsListActivity, R.color.m_surface), 17,
+                    MUi.color(this@MobileSettingsListActivity, R.color.m_line))
+                isClickable = true
+                setOnClickListener {
+                    NetLoginActivity.clearLogged(this@MobileSettingsListActivity, d)
+                    Toast.makeText(this@MobileSettingsListActivity, "已清除 ${d.name} 登录", Toast.LENGTH_SHORT).show()
+                    expanded = null
+                    render()
+                }
+            })
+            return box
+        }
+        val f = NetLoginFlow(this, d, qrDp = 170,
+            // 百度的码在网页里，得留够高度，不然只看到半张码
+            stageDp = if (d.key == "baidu") 330 else 0,
+            layerColorId = R.color.m_surface_2,
+            onLogged = { disk ->
+                Toast.makeText(this, "${disk.name} 已登录", Toast.LENGTH_SHORT).show()
+                expanded = null
+                // 回调在 WebView 的 JS 调用栈里，挪到下一帧再重绘（重绘会 destroy 这个 WebView）
+                body.post { render() }
+            })
+        flow = f
+        f.start()
+        return f.view
     }
 
     // ---------- Kazumi 规则 ----------
