@@ -344,49 +344,125 @@ object NetDiskResolver {
      * snap 带 cid 就能列目录，登录后也不会多给 pickcode —— 分享里的文件本来就没有，
      * 所以播放改走 share/downurl 拿直链，见 [p115PlayUrl]。
      */
-    private fun p115Files(shareCode: String, pwd: String, ck: String): List<P115File> {
+    /** 分享目录快照；带 cid 就是列某个子目录 */
+    private fun p115Snap(
+        shareCode: String, cid: String, pwd: String, ck: String, limit: Int,
+    ): JSONArray? {
         val pwdQ = if (pwd.isNotBlank()) "&receive_code=$pwd" else ""
-        val snap = JSONObject(get("$P115_API/share/snap?share_code=$shareCode&offset=0&limit=100$pwdQ",
-            ck, P115_UA, P115_REF))
-        if (!snap.optBoolean("state")) {
-            lastError = "115 分享打不开：" + snap.optString("error").ifBlank { "参数错误" }
-            Trace.i("netdisk", "115 snap 失败: ${snap.optString("error")}")
-            return emptyList()
+        val cidQ = if (cid.isBlank()) "" else "&cid=$cid"
+        val url = "$P115_API/share/snap?share_code=$shareCode$cidQ&offset=0&limit=$limit$pwdQ"
+        val o = runCatching { JSONObject(get(url, ck, P115_UA, P115_REF)) }.getOrNull()
+        if (o == null || !o.optBoolean("state")) {
+            lastError = "115 分享打不开：" + o?.optString("error").orEmpty().ifBlank { "参数错误" }
+            Trace.i("netdisk", "115 snap 失败 cid=$cid: ${o?.optString("error")}")
+            return null
         }
-        val data = snap.optJSONObject("data") ?: return emptyList()
-        val root = data.optJSONArray("list") ?: JSONArray()
-        // 根目录里直接是视频（单文件分享）→ 直接取
-        var folderCid = ""
-        val direct = ArrayList<P115File>()
-        for (i in 0 until root.length()) {
-            val o = root.optJSONObject(i) ?: continue
-            if (p115IsFolder(o)) {
-                if (folderCid.isBlank()) folderCid = o.optString("cid")
-            } else {
-                direct += p115FileOf(o)
-            }
-        }
-        if (direct.isNotEmpty()) return direct
-        if (folderCid.isBlank()) return emptyList()
+        return o.optJSONObject("data")?.optJSONArray("list")
+    }
 
-        // 进文件夹列一层（另一个分享快照，匿名也能读）
-        val snapUrl = "$P115_API/share/snap?share_code=$shareCode&cid=$folderCid" +
-            "&offset=0&limit=200$pwdQ"
-        val inner = JSONObject(get(snapUrl, ck, P115_UA, P115_REF))
-        if (!inner.optBoolean("state")) {
-            lastError = "115 目录读取失败：" + inner.optString("error").ifBlank { "请稍后再试" }
-            Trace.i("netdisk", "115 snap cid 失败: ${inner.optString("error")}")
-            return emptyList()
-        }
-        val arr = inner.optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
+    /** 某一层里的视频，不再往下钻 */
+    private fun p115VideosIn(shareCode: String, cid: String, pwd: String, ck: String): List<P115File> {
+        val arr = p115Snap(shareCode, cid, pwd, ck, 200) ?: return emptyList()
         val out = ArrayList<P115File>()
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             if (p115IsFolder(o)) continue
             out += p115FileOf(o)
         }
-        // 集号优先，别按字符串排（S01E10 会排到 S01E2 前面）
         out.sortBy { EpNames.episodeNo(it.name) ?: Int.MAX_VALUE }
+        return out
+    }
+
+    /** 某一层里的子目录：名字 → cid */
+    private fun p115FoldersIn(
+        shareCode: String, cid: String, pwd: String, ck: String,
+    ): List<Pair<String, String>> {
+        val arr = p115Snap(shareCode, cid, pwd, ck, 200) ?: return emptyList()
+        val out = ArrayList<Pair<String, String>>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (!p115IsFolder(o)) continue
+            val c = o.optString("cid")
+            if (c.isNotBlank()) out += o.optString("n") to c
+        }
+        return out
+    }
+
+    /** 分享里的一个版本目录，比如「超清高码」「臻彩MAXPLUS」，各 40 集 */
+    data class ShareNode(val name: String, val id: String, val files: List<Pair<String, String>>)
+
+    /**
+     * 分享里按子目录分的版本：同一部剧把不同画质各放一个文件夹时，一个文件夹就是一条线路。
+     * 没有这种结构返回空，调用方照旧按单条线路展开分集。
+     */
+    suspend fun shareDirs(pageUrl: String): List<ShareNode> = withContext(Dispatchers.IO) {
+      runCatching {
+        val (disk, id) = detect(pageUrl)
+        if (disk != Disk.P115 || id.isBlank()) return@runCatching emptyList()
+        val ck = cookie("115.com")
+        val pwd = p115Pwd(pageUrl)
+        // 根里直接是视频 → 没有版本之分
+        if (p115VideosIn(id, "", pwd, ck).isNotEmpty()) return@runCatching emptyList()
+        var folders = p115FoldersIn(id, "", pwd, ck)
+        // 根常常只是「剧名」这一层空壳，真正分版本的在它下一层
+        var depth = 0
+        while (folders.size == 1 && depth < 2) {
+            val only = folders[0].second
+            val deeper = p115FoldersIn(id, only, pwd, ck)
+            if (deeper.isEmpty()) break
+            folders = deeper
+            depth++
+        }
+        if (folders.size < 2) return@runCatching emptyList()
+        val nodes = folders.mapNotNull { (name, cid) ->
+            val fs = p115VideosIn(id, cid, pwd, ck)
+            if (fs.size < 2) null else ShareNode(name, cid, fs.map { it.name to it.fid })
+        }
+        Trace.i("netdisk", "115 分享按目录分成 ${nodes.size} 个版本：${nodes.map { it.name to it.files.size }}")
+        if (nodes.size < 2) emptyList() else nodes
+      }.getOrDefault(emptyList())
+    }
+
+    private fun p115Files(
+        shareCode: String, pwd: String, ck: String, firstBranchOnly: Boolean = false,
+    ): List<P115File> {
+        val out = ArrayList<P115File>()
+        val seen = HashSet<String>()
+
+        /** 返回这一层拿到的视频数。目录可能套好几层（根 → 季 → 版本 → 集），逐层下钻。 */
+        fun walk(cid: String, depth: Int): Int {
+            if (depth > 4) return 0
+            val arr = p115Snap(shareCode, cid, pwd, ck, if (depth == 0) 100 else 200) ?: return 0
+            val folders = ArrayList<String>()
+            val videos = ArrayList<P115File>()
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (p115IsFolder(o)) {
+                    o.optString("cid").takeIf { it.isNotBlank() }?.let { folders += it }
+                } else {
+                    videos += p115FileOf(o)
+                }
+            }
+            // 同一层里按集号排，别按字符串（S01E10 会排到 S01E2 前面）
+            videos.sortBy { EpNames.episodeNo(it.name) ?: Int.MAX_VALUE }
+            out += videos
+            if (videos.isNotEmpty()) return videos.size
+            if (folders.isEmpty()) return 0
+            var got = 0
+            var tried = 0
+            for (f in folders) {
+                if (!seen.add(f)) continue
+                if (++tried > 20) break
+                val n = walk(f, depth + 1)
+                got += n
+                // 分集列表只要一个版本：「超清高码」和「臻彩MAXPLUS」各 40 集，
+                // 全拼起来会变成 80 集重复两遍。播放那边不传这个开关，要全量才能按 fid 定位。
+                if (firstBranchOnly && n > 0) break
+            }
+            return got
+        }
+
+        walk("", 0)
         Trace.i("netdisk", "115 分享 $shareCode 里 ${out.size} 个视频：${out.take(3).map { it.name }}")
         return out
     }
@@ -684,7 +760,8 @@ object NetDiskResolver {
         val ck = cookie("115.com")
         // 未登录也能靠 share/snap 拿到分集名（只是拿不到播放标识），
         // 分集清单先显示对；真去播的时候 resolve115 会拦一次登录
-        val files = p115Files(shareCode, p115Pwd(pageUrl), ck)
+        // 只取一个版本：两个版本会摊出双倍集数，名字还一样
+        val files = p115Files(shareCode, p115Pwd(pageUrl), ck, firstBranchOnly = true)
         return files.map { it.name }
     }
 
@@ -701,7 +778,10 @@ object NetDiskResolver {
             Trace.i("netdisk", "115 未登录")
             return null
         }
-        val files = p115Files(shareCode, p115Pwd(pageUrl), ck)
+        val all = p115Files(shareCode, p115Pwd(pageUrl), ck)
+        // 详情页把「超清高码 / 臻彩MAXPLUS」拆成了两条线路，播放只在本目录里找文件
+        val wantDir = Regex("#tvbox_dir=([0-9A-Za-z]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val files = if (wantDir.isNotBlank()) all.filter { it.cid == wantDir }.ifEmpty { all } else all
         if (files.isEmpty()) {
             if (lastError.isBlank()) lastError = "分享里没找到视频"
             return null

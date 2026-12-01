@@ -616,6 +616,26 @@ class DetailActivity : AppCompatActivity() {
         epAdapter.notifyDataSetChanged()
     }
 
+    /** 让聚焦的集数按钮留在视口里，并在下方留出一行，供焦点继续下移 */
+    private fun keepFocusVisible(v: View) {
+        if (!::epGrid.isInitialized || v.parent == null) return
+        val h = v.height
+        if (h <= 0) return
+        val top = v.top
+        val bottom = v.bottom
+        val dy = when {
+            top < epGrid.paddingTop -> top - epGrid.paddingTop
+            // 预留下方一行：预留量不超过一行，避免一次跳太多
+            bottom + h > epGrid.height -> (bottom + h) - epGrid.height
+            else -> 0
+        }
+        if (dy == 0) return
+        val range = epGrid.computeVerticalScrollRange() - epGrid.height
+        if (range <= 0) return
+        val cur = epGrid.computeVerticalScrollOffset()
+        epGrid.scrollBy(0, dy.coerceIn(-cur, range - cur))
+    }
+
     private fun playEpisode(i: Int) {
         val v = full ?: vod ?: return
         val s = site ?: return
@@ -739,6 +759,12 @@ class DetailActivity : AppCompatActivity() {
             )
             holder.name.isSelected = row.isLast
             holder.name.setOnClickListener { row.onClick() }
+            // 遥控器焦点下移时，RecyclerView 只在已绑定的行里找下一个焦点，
+            // 走到最后一行就卡住（下面的行还没创建）。聚焦时顺手往下多带一行，
+            // 让下一行提前绑定，焦点才走得下去。
+            holder.name.setOnFocusChangeListener { v, has ->
+                if (has) epGrid.post { keepFocusVisible(v) }
+            }
         }
 
         override fun getItemCount() = rows.size

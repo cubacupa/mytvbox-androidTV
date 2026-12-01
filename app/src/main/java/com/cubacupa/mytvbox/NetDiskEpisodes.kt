@@ -38,8 +38,50 @@ object NetDiskEpisodes {
     /** 整部片子（所有线路）展开，线路之间互不影响 */
     suspend fun expandAll(v: Vod): Vod {
         if (v.lines.isEmpty()) return v
-        val out = v.lines.map { expand(it) }
-        return if (out == v.lines) v else v.copy(lines = out)
+        val out = ArrayList<PlayLine>()
+        var changed = false
+        for (line in v.lines) {
+            val sub = split(line)
+            if (sub.size != 1 || sub[0] != line) changed = true
+            out += sub
+        }
+        return if (!changed) v else v.copy(lines = out)
+    }
+
+    /** 分享里按子目录分的版本 → 拆成多条线路（每个目录一条） */
+    private val dirCache = ConcurrentHashMap<String, List<NetDiskResolver.ShareNode>>()
+
+    /**
+     * 一条网盘线路拆成几条。
+     *
+     * 115 分享常把同一部剧的不同画质各放一个文件夹（「超清高码」40 集 +
+     * 「臻彩MAXPLUS」40 集），采集站会把它们拼成一条 80 集的线路。
+     * 这里按目录拆开：一个目录一条线路，各 40 集，播放时按目录找文件。
+     */
+    private suspend fun split(line: PlayLine): List<PlayLine> {
+        val urls = line.urls.filter { it.isNotBlank() }
+        if (urls.isEmpty()) return listOf(line)
+        // 采集站常把分享封成 base64（PlayLauncher 播放时才解），这里得先还原成明文才能读分享码
+        val plain = urls.map { PlayLauncher.unwrapNetDisk(it) ?: it }
+        val base = plain.first().substringBefore('#')
+        val bases = plain.map { it.substringBefore('#') }.distinct()
+        // 一条线路里混了不同分享就别拆，拆了也对不上
+        if (bases.size > 1) return listOf(line)
+        if (NetDiskResolver.diskLabel(base) == null) return listOf(line)
+        // 已经拆过的线路别再拆一遍
+        if (urls.first().contains("#tvbox_dir=")) return listOf(line)
+        val dirs = dirCache.getOrPut(base) { NetDiskResolver.shareDirs(base) }
+        if (dirs.size < 2) return listOf(expand(line))
+        Trace.i("eps", "网盘按目录拆线路 ${line.flag}：${dirs.map { it.name to it.files.size }}")
+        return dirs.map { d ->
+            PlayLine(
+                flag = d.name.ifBlank { line.flag },
+                urls = d.files.mapIndexed { i, f ->
+                    "$base#tvbox_dir=${d.id}&tvbox_fid=${f.second}&tvbox_fi=$i"
+                },
+                names = d.files.mapIndexed { i, f -> epName(f.first, i) },
+            )
+        }
     }
 
     /**

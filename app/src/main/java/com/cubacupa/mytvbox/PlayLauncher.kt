@@ -260,7 +260,7 @@ class PlayLauncher(
          * App 有自己的登录态，这里直接拆出分享 id 拼成标准分享链，交给 NetDiskResolver。
          * 不是这种封装（普通 URL / 其它格式）返回 null，走原来的流程。
          */
-        private fun unwrapNetDisk(raw: String): String? {
+        fun unwrapNetDisk(raw: String): String? {
             if (!raw.startsWith("eyJ")) return null // base64 的 '{"'
             val decoded = try {
                 val pad = "=".repeat((4 - raw.length % 4) % 4)
