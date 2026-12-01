@@ -276,7 +276,7 @@ class MobileDetailActivity : AppCompatActivity() {
                 val cfgLocal = cfg
                 when {
                     haveLines -> v
-                    cfgLocal != null -> MobileRepo(this@MobileDetailActivity).detail(s, v.id)
+                    cfgLocal != null -> MobileRepo(this@MobileDetailActivity).detail(s, v)
                     else -> null
                 }
             } catch (e: Throwable) {
@@ -363,9 +363,10 @@ class MobileDetailActivity : AppCompatActivity() {
     private fun loadFrom(hit: SpiderEngine.SourceHit) {
         status.text = "正在加载${hit.site.name}…"
         lifecycleScope.launch {
-            val d = try {
+            // 搜的时候已经展开过目录的，直接用，不再等第二次网络
+            val d = hit.detail ?: try {
                 hit.site.spiderClass?.let { withTimeoutOrNull(15_000) {
-                    SpiderEngine.detail(it, hit.vod.id, hit.site.ext)
+                    SpiderEngine.detailFor(it, hit.site.ext, hit.vod)
                 } }
             } catch (e: Throwable) {
                 null

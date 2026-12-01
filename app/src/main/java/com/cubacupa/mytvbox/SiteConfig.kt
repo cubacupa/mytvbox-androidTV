@@ -103,11 +103,14 @@ data class Vod(
     val doubanId: String = "",
     val doubanScore: String = "",
     val lines: List<PlayLine> = emptyList(),
+    /** catvod 的 vod_tag：为 folder 时这一项是目录，id 不是详情 id，得再列一层 */
+    val tag: String = "",
 ) {
     /** 第一条线路的 flag / 剧集，兼容老调用 */
     val playFlag: String get() = lines.firstOrNull()?.flag.orEmpty()
     val playUrls: List<String> get() = lines.firstOrNull()?.urls ?: emptyList()
     val hasPlay: Boolean get() = lines.any { it.urls.isNotEmpty() }
+    val isFolder: Boolean get() = tag.equals("folder", ignoreCase = true)
 }
 
 /** 一条线路：flag 是线路名（如 m3u8 / 腾讯），urls 是分集地址，names 是与之一一对应的集名 */

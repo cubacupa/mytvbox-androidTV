@@ -303,8 +303,11 @@ class DetailActivity : AppCompatActivity() {
         }
         val clazz = s.spiderClass ?: return
         lifecycleScope.launch {
+            // 目录型站点的 id 不是详情 id，得先把目录展开，多给点时间
             val d = try {
-                withTimeoutOrNull(15_000) { SpiderEngine.detail(clazz, v.id, s.ext) }
+                withTimeoutOrNull(if (v.isFolder) 45_000 else 15_000) {
+                    SpiderEngine.detailFor(clazz, s.ext, v)
+                }
             } catch (e: Throwable) {
                 null
             }
@@ -691,8 +694,11 @@ class DetailActivity : AppCompatActivity() {
     private fun loadFrom(hit: SpiderEngine.SourceHit) {
         status.text = "正在加载${hit.site.name}…"
         lifecycleScope.launch {
-            val d = try {
-                hit.site.spiderClass?.let { withTimeoutOrNull(15_000) { SpiderEngine.detail(it, hit.vod.id, hit.site.ext) } }
+            // 搜的时候已经展开过目录的，直接用，不再等第二次网络
+            val d = hit.detail ?: try {
+                hit.site.spiderClass?.let { withTimeoutOrNull(15_000) {
+                    SpiderEngine.detailFor(it, hit.site.ext, hit.vod)
+                } }
             } catch (e: Throwable) {
                 null
             }

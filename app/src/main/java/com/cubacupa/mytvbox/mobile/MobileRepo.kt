@@ -142,6 +142,15 @@ internal class MobileRepo(private val activity: AppCompatActivity) {
             }
         }
 
+    /** 拿详情；列表项是目录（vod_tag=folder）的要先展开，别拿目录 id 当详情 id 调 */
+    suspend fun detail(site: Site, v: Vod): Vod? =
+        if (v.isFolder) {
+            val clazz = site.spiderClass ?: return null
+            SpiderEngine.detailFor(clazz, site.ext, v)
+        } else {
+            detail(site, v.id)
+        }
+
     suspend fun search(site: Site, key: String, page: Int = 1): List<Vod> =
         when {
             KazumiApi.isKazumi(site) -> KazumiApi.search(activity, site, key)

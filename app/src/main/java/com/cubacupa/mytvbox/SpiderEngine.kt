@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -280,6 +281,78 @@ object SpiderEngine {
             }
         }
 
+    /**
+     * 详情；目录项先展开，普通项直接取详情。
+     *
+     * 有的站点（四盘聚合这类）列表里每一项都是 `vod_tag=folder`，id 是
+     * `/movies/123/@folder` 这种路径，拿去调 detailContent 只会抛 JSONException，
+     * 看着就像「这个站拿不到源」。真正的线路在目录里面。
+     */
+    suspend fun detailFor(clazz: String, ext: String?, v: Vod, timeoutMs: Long = 12_000): Vod? =
+        if (v.isFolder) folderPlayable(clazz, ext, v) else detail(clazz, v.id, ext, timeoutMs)
+
+    /**
+     * 把一个目录展开成可播的片子：目录里可能还是一层目录（每个网盘一个），
+     * 也可能直接是片源。所有拿得到的线路合成一条返回。
+     *
+     * 一条都拿不到返回 null —— 调用方据此不把它列进来源列表，
+     * 而不是先列出来、点进去再说一句「也拿不到播放源」。
+     */
+    suspend fun folderPlayable(clazz: String, ext: String?, folder: Vod, maxCalls: Int = 6): Vod? {
+        val budget = intArrayOf(maxCalls)
+        // 一个目录里可能挂几十个网盘条目，逐个问太慢；给个总时限，
+        // 超时当拿不到，别把整个搜源拖死（其他站的结果也跟着一起等）
+        val lines = try {
+            withTimeoutOrNull(20_000) { linesUnder(clazz, ext, folder, 0, budget) }
+        } catch (e: Throwable) {
+            null
+        } ?: emptyList()
+        val uniq = lines.distinctBy { it.flag to it.urls.firstOrNull() }
+        Trace.i("folder", "目录「${folder.name}」展开：${lines.size} 条线路，去重后 ${uniq.size}")
+        if (uniq.isEmpty()) return null
+        return folder.copy(tag = "", lines = uniq)
+    }
+
+    private suspend fun linesUnder(
+        clazz: String, ext: String?, v: Vod, depth: Int, budget: IntArray,
+    ): List<PlayLine> {
+        if (!v.isFolder) {
+            if (budget[0] <= 0) return emptyList()
+            budget[0]--
+            val d = try { detail(clazz, v.id, ext, 12_000) } catch (e: Throwable) { null } ?: return emptyList()
+            // 同一部片在几个网盘里各有一份，用目录名当线路前缀，界面上才分得清
+            val prefix = v.name.trim()
+            return d.lines.filter { it.urls.isNotEmpty() }.map { l ->
+                if (prefix.isEmpty() || l.flag.startsWith(prefix)) l else l.copy(flag = "$prefix · ${l.flag}")
+            }
+        }
+        if (depth >= 3) return emptyList()
+        // 有的站把下一层直接塞进目录 id 里（一个 JSON，键是分组名、值是子项数组），
+        // 这种不用再发请求；拿 id 去问 categoryContent 反而会被当路径解析失败。
+        val inline = parseInlineFolder(v.id)
+        val kids = if (inline.isNotEmpty()) inline else {
+            try { categoryPage(clazz, v.id, "1", ext).videos } catch (e: Throwable) { emptyList() }
+        }
+        if (kids.isEmpty()) return emptyList()
+        return kids.take(8).flatMap { linesUnder(clazz, ext, it, depth + 1, budget) }
+    }
+
+    /** 目录 id 是 JSON 时取出里面的子项；不是 JSON 返回空 */
+    private fun parseInlineFolder(id: String): List<Vod> {
+        val s = id.trim()
+        if (!s.startsWith("{")) return emptyList()
+        return try {
+            val o = JSONObject(s)
+            val out = mutableListOf<Vod>()
+            for (k in o.keys()) {
+                out += parseVodArray(o.optJSONArray(k))
+            }
+            out
+        } catch (e: Throwable) {
+            emptyList()
+        }
+    }
+
     suspend fun search(
         clazz: String, key: String, extend: String?,
         pg: String = "1", timeoutMs: Long = 25_000,
@@ -320,7 +393,8 @@ object SpiderEngine {
 
     // ---------- 全站搜源 ----------
 
-    data class SourceHit(val site: Site, val vod: Vod)
+    /** detail 非空表示搜的时候就顺手取到了线路，点进去不用再等 */
+    data class SourceHit(val site: Site, val vod: Vod, val detail: Vod? = null)
 
     /** 优先尝试的站点：实测能直接出流的排前面 */
     private val PREFERRED = listOf("KanJu", "bandeng", "Rebo")
@@ -371,9 +445,24 @@ object SpiderEngine {
                             Log.i(TAG, "searchAll ${site.key}: ${list.size} 条，同名=${best?.name ?: "-"}")
                             Trace.i("searchAll", "${site.key}: ${list.size} 条，同名=${best?.name ?: "-"}")
                             if (best != null) {
-                                val hit = SourceHit(site, best)
-                                hits += hit
-                                onHit?.invoke(hit)
+                                // 目录型站点当场展开：展开后一条线路都没有，就别摆进来源列表，
+                                // 否则点一次弹一句「也拿不到播放源」，白白占一行
+                                val playable = if (best.isFolder) {
+                                    try {
+                                        folderPlayable(site.spiderClass!!, site.ext, best)
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                } else {
+                                    null
+                                }
+                                if (best.isFolder && playable == null) {
+                                    Trace.i("searchAll", "${site.key}: 目录里没有可用线路，不进列表")
+                                } else {
+                                    val hit = SourceHit(site, best, playable)
+                                    hits += hit
+                                    onHit?.invoke(hit)
+                                }
                             }
                         } catch (_: Throwable) {
                         }
@@ -520,6 +609,7 @@ object SpiderEngine {
                     v.optString("vod_douban_score").ifBlank { v.optString("vod_score") },
                 ),
                 lines = lines,
+                tag = v.optString("vod_tag"),
             )
         }
         return out
