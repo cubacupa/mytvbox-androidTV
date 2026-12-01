@@ -47,7 +47,6 @@ class NetLoginActivity : AppCompatActivity() {
         fun open(ctx: Context, key: String) {
             ctx.startActivity(Intent(ctx, NetLoginActivity::class.java).putExtra(KEY, key))
         }
-        fun open(ctx: Context) = open(ctx, NetDiskLogin.DISKS.first().key)
     }
 
     private lateinit var disk: NetDiskLogin.Disk
