@@ -213,16 +213,22 @@ object EpNames {
     }
 
     // 扩展名不一定在结尾：网盘站常给「[2.4GB]片名.S01E01....mp4【片名[全29集]】」
-    private val VID_EXT = Regex("\\.(mp4|mkv|m3u8|ts|avi|mov|flv|wmv|rmvb)(?:[^a-zA-Z0-9]|$)",
+    private val VID_EXT = Regex("\\.(mp4|mkv|iso|m2ts|mts|ts|avi|mov|flv|wmv|rmvb|rm|mpg|vob|m4v|m3u8)(?:[^a-zA-Z0-9]|$)",
         RegexOption.IGNORE_CASE)
     /** 从文件名/集名里认出集号，认不出返回 null（排序用，别按字符串比 S01E10 和 S01E2） */
     fun episodeNo(raw: String): Int? {
         VID_SXXEXX.find(raw)?.let { return it.groupValues[2].toIntOrNull() }
+        VID_E_ONLY.find(raw)?.let { return it.groupValues[1].toIntOrNull() }
         VID_CN_EP.find(raw)?.let { return it.groupValues[1].toIntOrNull() }
         return null
     }
 
     private val VID_SXXEXX = Regex("[Ss](\\d{1,2})[ ._-]?[Ee](\\d{1,3})")
+    /**
+     * 没有季号、只有集标的写法：「全季 E07」「XXX-1 E07」。
+     * 蓝光原盘的分享常这么命名，认不出集号就排不出序、也判断不了哪几个文件是同一集的不同版本。
+     */
+    private val VID_E_ONLY = Regex("(?:^|[^A-Za-z])[Ee](\\d{1,3})(?![0-9])")
     private val VID_CN_EP = Regex("第\\s*(\\d{1,4})\\s*[集话話]")
     // 「01.mp4」「12 - 标题.mp4」这种开头就是集号的
     private val VID_LEAD_NUM = Regex("^\\s*(\\d{1,3})\\s*[.\\s_-]")
@@ -234,6 +240,7 @@ object EpNames {
     private fun epTitle(raw: String, i: Int): String {
         if (raw.isBlank()) return "第${i + 1}集"
         VID_SXXEXX.find(raw)?.let { return "第${it.groupValues[2].toInt()}集" }
+        VID_E_ONLY.find(raw)?.let { return "第${it.groupValues[1].toInt()}集" }
         VID_CN_EP.find(raw)?.let { return "第${it.groupValues[1].toInt()}集" }
         if (!VID_EXT.containsMatchIn(raw)) return raw
         VID_LEAD_NUM.find(raw)?.let { return "第${it.groupValues[1].toInt()}集" }

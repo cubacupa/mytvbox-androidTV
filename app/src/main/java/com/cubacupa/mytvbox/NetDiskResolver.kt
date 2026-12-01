@@ -196,7 +196,7 @@ object NetDiskResolver {
     fun fileIndex(url: String): Int =
         Regex("#tvbox_fi=(\\d+)").find(url)?.groupValues?.get(1)?.toIntOrNull() ?: 0
 
-    private val VID_RE = Regex("\\.(mp4|mkv|m3u8|ts|avi|mov|flv|wmv|rmvb)$", RegexOption.IGNORE_CASE)
+    private val VID_RE = Regex("\\.(mp4|mkv|iso|m2ts|mts|m3u8|ts|avi|mov|flv|wmv|rmvb|rm|mpg|vob|m4v)$", RegexOption.IGNORE_CASE)
 
     private fun isVideo(o: JSONObject): Boolean =
         o.optInt("category", -1) == 1 || o.optString("file_name").contains(VID_RE)
@@ -360,72 +360,139 @@ object NetDiskResolver {
         return o.optJSONObject("data")?.optJSONArray("list")
     }
 
-    /** 某一层里的视频，不再往下钻 */
-    private fun p115VideosIn(shareCode: String, cid: String, pwd: String, ck: String): List<P115File> {
-        val arr = p115Snap(shareCode, cid, pwd, ck, 200) ?: return emptyList()
-        val out = ArrayList<P115File>()
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            if (p115IsFolder(o)) continue
-            out += p115FileOf(o)
-        }
-        out.sortBy { EpNames.episodeNo(it.name) ?: Int.MAX_VALUE }
-        return out
-    }
+    /** 分享里一个「装了整季」的目录（版本目录/季目录/CD 目录都算），name 是目录名 */
+    data class ShareNode(
+        val name: String,
+        val id: String,
+        val files: List<Pair<String, String>>,
+        val disk: String = "",
+    )
 
-    /** 某一层里的子目录：名字 → cid */
-    private fun p115FoldersIn(
-        shareCode: String, cid: String, pwd: String, ck: String,
-    ): List<Pair<String, String>> {
-        val arr = p115Snap(shareCode, cid, pwd, ck, 200) ?: return emptyList()
-        val out = ArrayList<Pair<String, String>>()
-        for (i in 0 until arr.length()) {
-            val o = arr.optJSONObject(i) ?: continue
-            if (!p115IsFolder(o)) continue
-            val c = o.optString("cid")
-            if (c.isNotBlank()) out += o.optString("n") to c
-        }
-        return out
-    }
-
-    /** 分享里的一个版本目录，比如「超清高码」「臻彩MAXPLUS」，各 40 集 */
-    data class ShareNode(val name: String, val id: String, val files: List<Pair<String, String>>)
+    /** 目录项：name 显示名，id 定位用（115 cid / 夸克 UC fid），folder 区分目录和文件 */
+    private class Entry(val name: String, val id: String, val folder: Boolean)
 
     /**
-     * 分享里按子目录分的版本：同一部剧把不同画质各放一个文件夹时，一个文件夹就是一条线路。
-     * 没有这种结构返回空，调用方照旧按单条线路展开分集。
+     * 分享目录树 → 所有「装了整季」的叶子目录，带目录名。
+     *
+     * 不假设层级（根 → 剧名 → 季 → 版本 → 集 都可能），一路下钻到有 ≥2 个视频的那层。
+     * 各家网盘只负责实现「列一层」，遍历和判定在这里统一做 —— 版本拆分才不会只对 115 生效。
      */
-    suspend fun shareDirs(pageUrl: String): List<ShareNode> = withContext(Dispatchers.IO) {
-      runCatching {
-        val (disk, id) = detect(pageUrl)
-        if (disk != Disk.P115 || id.isBlank()) return@runCatching emptyList()
-        val ck = cookie("115.com")
-        val pwd = p115Pwd(pageUrl)
-        // 根里直接是视频 → 没有版本之分
-        if (p115VideosIn(id, "", pwd, ck).isNotEmpty()) return@runCatching emptyList()
-        var folders = p115FoldersIn(id, "", pwd, ck)
-        // 根常常只是「剧名」这一层空壳，真正分版本的在它下一层
-        var depth = 0
-        while (folders.size == 1 && depth < 2) {
-            val only = folders[0].second
-            val deeper = p115FoldersIn(id, only, pwd, ck)
-            if (deeper.isEmpty()) break
-            folders = deeper
-            depth++
-        }
-        if (folders.size < 2) return@runCatching emptyList()
-        val nodes = folders.mapNotNull { (name, cid) ->
-            val fs = p115VideosIn(id, cid, pwd, ck)
-            if (fs.size < 2) null else ShareNode(name, cid, fs.map { it.name to it.fid })
-        }
-        Trace.i("netdisk", "115 分享按目录分成 ${nodes.size} 个版本：${nodes.map { it.name to it.files.size }}")
-        if (nodes.size < 2) emptyList() else nodes
-      }.getOrDefault(emptyList())
+    suspend fun shareTree(pageUrl: String): List<ShareNode> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (disk, id) = detect(pageUrl)
+            if (id.isBlank()) return@runCatching emptyList()
+            val label = diskLabel(pageUrl).orEmpty()
+            val children: (String) -> List<Entry> = when (disk) {
+                Disk.P115 -> {
+                    val ck = cookie("115.com")
+                    val pwd = p115Pwd(pageUrl)
+                    val lister: (String) -> List<Entry> = { cid -> p115Children(id, pwd, ck, cid) }
+                    lister
+                }
+                Disk.QUARK -> {
+                    val stoken = quarkToken(id) ?: return@runCatching emptyList()
+                    val lister: (String) -> List<Entry> = { fid -> quarkChildren(id, stoken, fid) }
+                    lister
+                }
+                Disk.UC -> {
+                    val stoken = ucToken(id) ?: return@runCatching emptyList()
+                    val lister: (String) -> List<Entry> = { fid -> ucChildren(id, stoken, fid) }
+                    lister
+                }
+                else -> return@runCatching emptyList()
+            }
+            val nodes = walkTree(children, label)
+            Trace.i("netdisk", "${label}分享分出 ${nodes.size} 个整季目录：${nodes.map { it.name to it.files.size }}")
+            nodes
+        }.getOrDefault(emptyList())
     }
 
-    private fun p115Files(
-        shareCode: String, pwd: String, ck: String, firstBranchOnly: Boolean = false,
-    ): List<P115File> {
+    /** 一层层钻到「有 ≥2 个视频」的目录就收手；一个整季都没找到就返回空，调用方按单条展开 */
+    private fun walkTree(children: (String) -> List<Entry>, disk: String): List<ShareNode> {
+        val out = ArrayList<ShareNode>()
+        val seen = HashSet<String>()
+        fun walk(dirId: String, name: String, depth: Int) {
+            if (depth > 4) return
+            val rows = children(dirId)
+            val folders = rows.filter { it.folder }
+            val vids = rows.filterNot { it.folder }
+                .sortedBy { EpNames.episodeNo(it.name) ?: Int.MAX_VALUE }
+            if (vids.size >= 2) {
+                out += ShareNode(name, dirId, vids.map { it.name to it.id }, disk)
+                return
+            }
+            for (f in folders.take(20)) {
+                if (f.id.isBlank() || !seen.add(f.id)) continue
+                walk(f.id, f.name, depth + 1)
+            }
+        }
+        walk("", "", 0)
+        return out
+    }
+
+    private fun p115Children(shareCode: String, pwd: String, ck: String, cid: String): List<Entry> {
+        val arr = p115Snap(shareCode, cid, pwd, ck, 200) ?: return emptyList()
+        val out = ArrayList<Entry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val folder = p115IsFolder(o)
+            val id = if (folder) o.optString("cid") else o.optString("fid").ifBlank { o.optString("file_id") }
+            out += Entry(o.optString("n"), id, folder)
+        }
+        return out
+    }
+
+    private fun quarkChildren(pwdId: String, stoken: String, fid: String): List<Entry> {
+        val url = "$quarkHost/share/sharepage/detail?pr=ucpro&fr=pc&uc_param_str=&pwd_id=$pwdId" +
+            "&stoken=${enc(stoken)}&pdir_fid=${fid.ifBlank { "0" }}&force=0&_page=1&_size=200&_fetch_total=1"
+        val list = runCatching {
+            JSONObject(get(url, "", QUARK_UA, quarkHome)).optJSONObject("data")?.optJSONArray("list")
+        }.getOrNull() ?: return emptyList()
+        val out = ArrayList<Entry>()
+        for (i in 0 until list.length()) {
+            val o = list.optJSONObject(i) ?: continue
+            val folder = o.optInt("file_type", 1) == 0
+            out += Entry(o.optString("file_name"), o.optString("fid"), folder)
+        }
+        return out
+    }
+
+    private fun ucChildren(pwdId: String, stoken: String, fid: String): List<Entry> {
+        val url = "$ucHost/share/sharepage/detail?pr=UCBrowser&fr=pc&pwd_id=$pwdId&stoken=${enc(stoken)}" +
+            "&pdir_fid=${fid.ifBlank { "0" }}&force=0&_page=1&_size=200&_fetch_total=1"
+        val list = runCatching {
+            JSONObject(get(url, "", UC_UA, ucHome)).optJSONObject("data")?.optJSONArray("list")
+        }.getOrNull() ?: return emptyList()
+        val out = ArrayList<Entry>()
+        for (i in 0 until list.length()) {
+            val o = list.optJSONObject(i) ?: continue
+            val folder = o.optInt("file_type", 1) == 0
+            out += Entry(o.optString("file_name"), o.optString("fid"), folder)
+        }
+        return out
+    }
+
+    /** 夸克分享的 stoken（列目录要带）；拿不到返回 null */
+    private fun quarkToken(pwdId: String): String? {
+        val t = runCatching {
+            JSONObject(post("$quarkHost/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
+                "{\"passcode\":\"\",\"pwd_id\":\"$pwdId\"}", "", QUARK_UA, quarkHome))
+        }.getOrNull() ?: return null
+        if (t.optInt("status") != 200) return null
+        return (t.optJSONObject("data") ?: t).optString("stoken").replace(" ", "+")
+    }
+
+    private fun ucToken(pwdId: String): String? {
+        val t = runCatching {
+            JSONObject(post("$ucHost/share/sharepage/v2/detail?pr=UCBrowser&fr=pc",
+                "{\"passcode\":\"\",\"pwd_id\":\"$pwdId\"}", "", UC_UA, ucHome))
+        }.getOrNull() ?: return null
+        if (t.optInt("status") != 200) return null
+        return (t.optJSONObject("data")?.optJSONObject("token_info")?.optString("stoken")
+            ?: t.optJSONObject("data")?.optString("stoken") ?: "").replace(" ", "+")
+    }
+
+    private fun p115Files(shareCode: String, pwd: String, ck: String): List<P115File> {
         val out = ArrayList<P115File>()
         val seen = HashSet<String>()
 
@@ -455,14 +522,16 @@ object NetDiskResolver {
                 if (++tried > 20) break
                 val n = walk(f, depth + 1)
                 got += n
-                // 分集列表只要一个版本：「超清高码」和「臻彩MAXPLUS」各 40 集，
-                // 全拼起来会变成 80 集重复两遍。播放那边不传这个开关，要全量才能按 fid 定位。
-                if (firstBranchOnly && n > 0) break
             }
             return got
         }
 
         walk("", 0)
+        // 目录是逐层遍历的，层与层之间也得按集号排：否则根里散放的「第37-40集」
+        // 会排到子目录「第01-36集」前面，选集顺序是乱的。认不出集号的比例高就不动（电影/杂项）
+        if (out.size > 1 && out.count { EpNames.episodeNo(it.name) != null } * 2 > out.size) {
+            out.sortBy { EpNames.episodeNo(it.name) ?: Int.MAX_VALUE }
+        }
         Trace.i("netdisk", "115 分享 $shareCode 里 ${out.size} 个视频：${out.take(3).map { it.name }}")
         return out
     }
@@ -760,8 +829,7 @@ object NetDiskResolver {
         val ck = cookie("115.com")
         // 未登录也能靠 share/snap 拿到分集名（只是拿不到播放标识），
         // 分集清单先显示对；真去播的时候 resolve115 会拦一次登录
-        // 只取一个版本：两个版本会摊出双倍集数，名字还一样
-        val files = p115Files(shareCode, p115Pwd(pageUrl), ck, firstBranchOnly = true)
+        val files = p115Files(shareCode, p115Pwd(pageUrl), ck)
         return files.map { it.name }
     }
 

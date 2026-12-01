@@ -475,26 +475,17 @@ class DetailActivity : AppCompatActivity() {
         return listOf(".m3u8", ".mp4", ".flv", ".mkv", ".ts").any { s.endsWith(it) }
     }
 
-    /** 默认集：HD 和 4K 同时存在时默认选 4K 那集（同一条线路下的两集，不是两条线路） */
+    /** 默认集：上次看过的优先；同一集混着多个画质版本时挑质量最高的 */
     private fun defaultEpIdx(): Int {
         val v = full ?: return 0
         val line = v.lines.getOrNull(lineIdx) ?: return 0
         val names = EpNames.of(line)
-        val hasHd = names.indexOfFirst { n ->
-            val x = n.lowercase()
-            x.contains("hd") || x.contains("1080")
-        }
-        val has4k = names.indexOfFirst { n ->
-            val x = n.lowercase()
-            x.contains("4k") || x.contains("2160")
-        }
-        if (hasHd >= 0 && has4k >= 0) return has4k
-        // 上次看过的优先，没有就第一集
         if (lastEp.isNotBlank()) {
             val i = names.indexOf(lastEp)
             if (i >= 0) return i
         }
-        return 0
+        val best = names.indices.maxByOrNull { VariantSplit.qualityScore(names[it]) } ?: 0
+        return if (VariantSplit.qualityScore(names[best]) > 0) best else 0
     }
 
     private fun renderLines(v: Vod) {

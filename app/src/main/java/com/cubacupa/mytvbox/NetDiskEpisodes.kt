@@ -48,40 +48,95 @@ object NetDiskEpisodes {
         return if (!changed) v else v.copy(lines = out)
     }
 
-    /** 分享里按子目录分的版本 → 拆成多条线路（每个目录一条） */
+    /** 分享目录树（带目录名）缓存：一个分享只读一次 */
     private val dirCache = ConcurrentHashMap<String, List<NetDiskResolver.ShareNode>>()
 
     /**
      * 一条网盘线路拆成几条。
      *
-     * 115 分享常把同一部剧的不同画质各放一个文件夹（「超清高码」40 集 +
-     * 「臻彩MAXPLUS」40 集），采集站会把它们拼成一条 80 集的线路。
-     * 这里按目录拆开：一个目录一条线路，各 40 集，播放时按目录找文件。
+     * 分享里可能把同一部剧的不同画质/不同季各放一个目录，也可能把一季切成 CD1/CD2；
+     * 还可能把两个分享链直接拼进一条线路。这几种在结构上长得都像「多条地址」，
+     * 所以不能按目录数或地址数拆 —— 交给 [VariantSplit]：它只看「同一集号有没有出现两次以上」，
+     * 有才是版本，没有就是分段。拆出来的是并列线路，界面上就是可切换的 chip。
      */
     private suspend fun split(line: PlayLine): List<PlayLine> {
         val urls = line.urls.filter { it.isNotBlank() }
         if (urls.isEmpty()) return listOf(line)
+        // 已经拆过的线路别再拆一遍
+        if (urls.any { it.contains("#tvbox_dir=") }) return listOf(line)
         // 采集站常把分享封成 base64（PlayLauncher 播放时才解），这里得先还原成明文才能读分享码
         val plain = urls.map { PlayLauncher.unwrapNetDisk(it) ?: it }
-        val base = plain.first().substringBefore('#')
-        val bases = plain.map { it.substringBefore('#') }.distinct()
-        // 一条线路里混了不同分享就别拆，拆了也对不上
-        if (bases.size > 1) return listOf(line)
-        if (NetDiskResolver.diskLabel(base) == null) return listOf(line)
-        // 已经拆过的线路别再拆一遍
-        if (urls.first().contains("#tvbox_dir=")) return listOf(line)
-        val dirs = dirCache.getOrPut(base) { NetDiskResolver.shareDirs(base) }
-        if (dirs.size < 2) return listOf(expand(line))
-        Trace.i("eps", "网盘按目录拆线路 ${line.flag}：${dirs.map { it.name to it.files.size }}")
-        return dirs.map { d ->
-            PlayLine(
-                flag = d.name.ifBlank { line.flag },
-                urls = d.files.mapIndexed { i, f ->
-                    "$base#tvbox_dir=${d.id}&tvbox_fid=${f.second}&tvbox_fi=$i"
-                },
-                names = d.files.mapIndexed { i, f -> epName(f.first, i) },
-            )
+        val bases = plain.map { it.substringBefore('#') }.filter { it.isNotBlank() }.distinct()
+        if (bases.isEmpty()) return listOf(line)
+        val disks = bases.map { NetDiskResolver.diskLabel(it) }
+        // 混了非网盘直链，或者本来就是几个网盘的备用源 → 不是「同一份内容的多版本」，不动
+        if (disks.any { it == null } || disks.toSet().size > 1) return listOf(line)
+
+        if (bases.size == 1) {
+            val base = bases[0]
+            val nodes = dirCache.getOrPut(base) { NetDiskResolver.shareTree(base) }
+            // 只有一个整季目录：没有版本可选，按老办法摊平
+            if (nodes.size < 2) return listOf(expand(line))
+            return splitNodes(line, base, nodes)
         }
+
+        // 同一个网盘的多个分享拼在一条线路里：各自读目录，合成一个池子再判版本
+        val trees = bases.map { b -> b to dirCache.getOrPut(b) { NetDiskResolver.shareTree(b) } }
+        // 有一条读不出目录就整体不做，免得把它的集数弄丢
+        if (trees.any { it.second.isEmpty() }) return listOf(line)
+        var seq = 0
+        val usedTags = HashSet<String>()
+        val items = ArrayList<VariantSplit.Item>()
+        trees.forEachIndexed { bi, (base, nodes) ->
+            nodes.forEach { n ->
+                var tag = n.name
+                if (tag.isBlank() || !usedTags.add(tag)) tag = "分享${bi + 1}"
+                n.files.forEach { f ->
+                    val i = seq++
+                    items += VariantSplit.Item(
+                        name = f.first,
+                        url = "$base#tvbox_dir=${n.id}&tvbox_fid=${f.second}&tvbox_fi=$i",
+                        tag = tag,
+                    )
+                }
+            }
+        }
+        val groups = VariantSplit.split(items, line.flag)
+        if (groups.size < 2) return listOf(line)
+        Trace.i("eps", "多分享拆线路 ${line.flag}：${groups.map { it.label to it.items.size }}")
+        return linesOf(groups)
+    }
+
+    /** 一个分享里的多个整季目录 → 版本判定 → 并列线路 */
+    private suspend fun splitNodes(
+        line: PlayLine,
+        base: String,
+        nodes: List<NetDiskResolver.ShareNode>,
+    ): List<PlayLine> {
+        var seq = 0
+        val items = nodes.flatMap { n ->
+            n.files.map { f ->
+                val i = seq++
+                VariantSplit.Item(
+                    name = f.first,
+                    url = "$base#tvbox_dir=${n.id}&tvbox_fid=${f.second}&tvbox_fi=$i",
+                    tag = n.name,
+                )
+            }
+        }
+        val groups = VariantSplit.split(items, line.flag)
+        // 判定是前后分段（CD1/CD2）而不是版本，合并成一条整季
+        if (groups.size < 2) return listOf(expand(line))
+        Trace.i("eps", "网盘拆线路 ${line.flag}：${groups.map { it.label to it.items.size }}")
+        return linesOf(groups)
+    }
+
+    private fun linesOf(groups: List<VariantSplit.Group>): List<PlayLine> = groups.map { g ->
+        PlayLine(
+            flag = g.label,
+            urls = g.items.map { it.url },
+            names = g.items.mapIndexed { i, it -> epName(it.name, i) },
+        )
     }
 
     /**
