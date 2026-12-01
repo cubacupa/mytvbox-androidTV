@@ -40,6 +40,10 @@ class SettingsActivity : AppCompatActivity() {
     companion object {
         const val RESULT_RELOAD = 1001
 
+        /** 资源站列表一帧建多少行：几十行一次全建会在弱盒子上卡一秒多 */
+        private const val SITE_ROWS_PER_FRAME = 12
+        private val SPIDER_FAILS = setOf("首页空", "超时", "失败", "jar 载入失败")
+
         private var pendingSites = 0
         private var pendingSite = ""
         private var pendingJar = false
@@ -123,6 +127,10 @@ class SettingsActivity : AppCompatActivity() {
         siteCountChip = findViewById(R.id.siteCountChip)
         liveCountChip = findViewById(R.id.liveCountChip)
         netLoginList = findViewById(R.id.netLoginList)
+        // 网盘行的入口：页面里自己切网盘，所以只留标题旁一个「管理」
+        findViewById<TextView>(R.id.netLoginManage).setOnClickListener {
+            TvNetLoginActivity.open(this)
+        }
 
         NavBar.build(this, navBar, NavBar.SETTINGS)
 
@@ -213,7 +221,9 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun renderNow() {
-        val siteCount = ConfigRepository.cachedConfig(this)?.sites?.size ?: pendingSites
+        // 配置只解析一次：cachedConfig 每次都把整份 JSON 重新 parse，三处各来一次白花一百毫秒
+        val cfg = ConfigRepository.cachedConfig(this)
+        val siteCount = cfg?.sites?.size ?: pendingSites
         val vodName = if (ConfigRepository.hasConfig(this)) {
             ConfigRepository.getConfigName(this)
         } else {
@@ -222,8 +232,8 @@ class SettingsActivity : AppCompatActivity() {
         siteCountChip.text = "$vodName · 站点 $siteCount"
         siteCountChip.setTextColor(ContextCompat.getColor(this, R.color.accent_text))
 
-        val liveCount = countLive()
-        liveCountChip.text = "${liveSourceName()} · 直播 $liveCount"
+        val liveCount = countLive(cfg)
+        liveCountChip.text = "${liveSourceName(cfg)} · 直播 $liveCount"
         liveCountChip.setTextColor(
             ContextCompat.getColor(
                 this,
@@ -233,23 +243,23 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     /** 顶栏直播源名：独立源优先，否则取跟随配置里的第一个源 */
-    private fun liveSourceName(): String {
+    private fun liveSourceName(cfg: TvConfig? = null): String {
         if (ConfigRepository.getLiveUrl(this).isNotBlank()) {
             return ConfigRepository.getLiveName(this)
         }
-        val first = ConfigRepository.cachedConfig(this)?.lives?.firstOrNull() ?: return "未配置"
+        val first = (cfg ?: ConfigRepository.cachedConfig(this))?.lives?.firstOrNull() ?: return "未配置"
         return first.name.ifBlank { ConfigRepository.labelOf(first.url) }
     }
 
     /** 直播源数量：独立源拉不到时用缓存配置里的 lives 数 */
-    private fun countLive(): Int {
+    private fun countLive(cfg: TvConfig? = null): Int {
         val u = ConfigRepository.getLiveUrl(this)
         if (u.isNotBlank()) {
             // 独立源的地址存的是 m3u/txt，频道数从上次体检结果或缓存里数
             return getSharedPreferences("xhub_live", MODE_PRIVATE)
                 .getInt("count", 0)
         }
-        return ConfigRepository.cachedConfig(this)?.lives?.size ?: 0
+        return (cfg ?: ConfigRepository.cachedConfig(this))?.lives?.size ?: 0
     }
 
     /** 保存并载入点播接口：留在设置页，回首页时主页按 siteSig 重载 */
@@ -446,6 +456,10 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     /** 豆瓣 + 四家网盘：每家一行，点进去对应扫码页 */
+    /**
+     * 六家网盘进的是同一个登录页（页内自己切），所以行里不再放按钮，
+     * 只在右边显示状态；入口统一是标题旁的「管理」。
+     */
     private fun renderNetLogin() {
         netLoginList.removeAllViews()
         for (d in NetLoginActivity.ALL_DISKS) {
@@ -457,34 +471,20 @@ class SettingsActivity : AppCompatActivity() {
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                     topMargin = dp(6)
                 }
-                setPadding(dp(10), dp(8), dp(8), dp(8))
+                setPadding(dp(10), dp(8), dp(10), dp(8))
                 background = ContextCompat.getDrawable(this@SettingsActivity, R.drawable.btn_ghost_bg)
-                isClickable = true
-                isFocusable = true
-                setOnClickListener { TvNetLoginActivity.open(this@SettingsActivity, d.key) }
             }
-            val col = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            col.addView(TextView(this).apply {
+            row.addView(TextView(this).apply {
                 text = d.name
                 textSize = 13f
                 setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_primary))
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             })
-            col.addView(TextView(this).apply {
+            row.addView(TextView(this).apply {
                 text = if (on) "已登录" else "未登录"
-                textSize = 11f
+                textSize = 11.5f
                 setTextColor(ContextCompat.getColor(this@SettingsActivity,
                     if (on) R.color.green_ok else R.color.text_dim))
-            })
-            row.addView(col)
-            row.addView(TextView(this).apply {
-                text = if (on) "管理" else "登录"
-                textSize = 12f
-                gravity = android.view.Gravity.CENTER
-                setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.accent_text))
-                setPadding(dp(12), 0, dp(4), 0)
             })
             netLoginList.addView(row)
         }
@@ -516,77 +516,95 @@ class SettingsActivity : AppCompatActivity() {
         val isDefault = BuiltinDefault.isBuiltinUrl(ConfigRepository.getConfigUrl(this))
         val curKey = ConfigRepository.getSiteKey(this)
         val collectedApis = MySitesStore.collected(this).map { MySitesStore.siteId(it) }.toSet()
-        cfg.sites.filter { it.name.isNotBlank() }.forEach { s ->
-            val row = layoutInflater.inflate(R.layout.item_saved, siteList, false)
-            row.findViewById<TextView>(R.id.savedName).text = s.name
-
-            val spiderProbe = spiderResults[s.key]
-            val probe = spiderProbe ?: SourceProbe.labelOf(s)
-            val rank = when {
-                spiderProbe == null -> SourceProbe.rankOf(s)
-                spiderProbe in setOf("首页空", "超时", "失败", "jar 载入失败") -> 1
-                else -> 0
+        val shown = cfg.sites.filter { it.name.isNotBlank() }
+        // 上百行一次全建要 1.2 秒左右（弱盒子），先出第一批，剩下的分帧补上
+        var next = 0
+        fun addBatch() {
+            if (!::siteList.isInitialized) return
+            val end = (next + SITE_ROWS_PER_FRAME).coerceAtMost(shown.size)
+            for (i in next until end) {
+                siteList.addView(buildSiteRow(shown[i], i, isDefault, curKey, collectedApis))
             }
-            row.findViewById<TextView>(R.id.savedUrl).apply {
-                text = "${probe.ifBlank { "type ${s.type}" }} · ${ConfigRepository.labelOf(s.api)}"
-                setTextColor(
-                    ContextCompat.getColor(
-                        this@SettingsActivity,
-                        when (rank) {
-                            0 -> R.color.green_ok
-                            1 -> R.color.bad_text
-                            else -> R.color.text_faint
-                        },
-                    ),
-                )
-            }
-
-            // 「切换」和「删除/收藏」做成平级点击区：左边整块可聚焦，右边独立按钮
-            row.background = null
-            row.isClickable = false
-            row.isFocusable = false
-            val left = (row as ViewGroup).getChildAt(0)
-            left.background = ContextCompat.getDrawable(this, R.drawable.row_focus_bar)
-            left.isClickable = true
-            left.isFocusable = true
-            left.isSelected = s.key == curKey
-            left.tag = "row:${s.key}"
-            val rowIndex = siteList.childCount
-            left.setOnClickListener {
-                if (s.key == curKey) return@setOnClickListener
-                ConfigRepository.saveSiteKey(this, s.key)
-                afterDefaultListChange(left.tag as String, rowIndex)
-                Toast.makeText(this, "已切到「${s.name}」，回首页生效", Toast.LENGTH_SHORT).show()
-            }
-
-            val btn = row.findViewById<TextView>(R.id.savedDel)
-            btn.tag = "act:${s.key}"
-            if (KazumiApi.isKazumi(s)) {
-                // 规则站有自己的删除入口，别在这里按「站点删除」处理
-                btn.visibility = View.GONE
-            } else if (isDefault) {
-                btn.text = "删除"
-                btn.setTextColor(ContextCompat.getColor(this, R.color.bad_text))
-                btn.setOnClickListener {
-                    val msg = MySitesStore.removeSite(this, s)
-                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                    afterDefaultListChange(btn.tag as String, rowIndex)
-                }
-            } else if (!MySitesStore.canCollect(s)) {
-                // 要配套 jar / 本地代理才跑得起来的站，收进 Default 会跟已有站互相顶掉，不给收录入口
-                btn.visibility = View.GONE
-            } else {
-                val has = MySitesStore.siteId(s) in collectedApis
-                btn.text = if (has) "已收录" else "收进Default"
-                btn.setTextColor(ContextCompat.getColor(this, R.color.pill_text))
-                btn.setOnClickListener {
-                    val msg = MySitesStore.toggle(this, s)
-                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
-                    afterDefaultListChange(btn.tag as String, rowIndex)
-                }
-            }
-            siteList.addView(row)
+            next = end
+            if (next < shown.size) siteList.post { addBatch() }
         }
+        addBatch()
+    }
+
+    /** 一行资源站：左边整块切站，右边按钮删除/收录 */
+    private fun buildSiteRow(
+        s: Site, rowIndex: Int, isDefault: Boolean, curKey: String, collectedApis: Set<String>,
+    ): View {
+        val row = layoutInflater.inflate(R.layout.item_saved, siteList, false)
+        row.findViewById<TextView>(R.id.savedName).text = s.name
+
+        val spiderProbe = spiderResults[s.key]
+        // target 只解一次：labelOf / rankOf 各自会把 ext 里的地址再解析一遍
+        val target = if (spiderProbe == null) SourceProbe.targetOf(s) else ""
+        val probe = spiderProbe ?: SourceProbe.label(target)
+        val rank = when {
+            spiderProbe == null -> SourceProbe.rank(target)
+            spiderProbe in SPIDER_FAILS -> 1
+            else -> 0
+        }
+        row.findViewById<TextView>(R.id.savedUrl).apply {
+            text = "${probe.ifBlank { "type ${s.type}" }} · ${ConfigRepository.labelOf(s.api)}"
+            setTextColor(
+                ContextCompat.getColor(
+                    this@SettingsActivity,
+                    when (rank) {
+                        0 -> R.color.green_ok
+                        1 -> R.color.bad_text
+                        else -> R.color.text_faint
+                    },
+                ),
+            )
+        }
+
+        // 「切换」和「删除/收藏」做成平级点击区：左边整块可聚焦，右边独立按钮
+        row.background = null
+        row.isClickable = false
+        row.isFocusable = false
+        val left = (row as ViewGroup).getChildAt(0)
+        left.background = ContextCompat.getDrawable(this, R.drawable.row_focus_bar)
+        left.isClickable = true
+        left.isFocusable = true
+        left.isSelected = s.key == curKey
+        left.tag = "row:${s.key}"
+        left.setOnClickListener {
+            if (s.key == curKey) return@setOnClickListener
+            ConfigRepository.saveSiteKey(this, s.key)
+            afterDefaultListChange(left.tag as String, rowIndex)
+            Toast.makeText(this, "已切到「${s.name}」，回首页生效", Toast.LENGTH_SHORT).show()
+        }
+
+        val btn = row.findViewById<TextView>(R.id.savedDel)
+        btn.tag = "act:${s.key}"
+        if (KazumiApi.isKazumi(s)) {
+            // 规则站有自己的删除入口，别在这里按「站点删除」处理
+            btn.visibility = View.GONE
+        } else if (isDefault) {
+            btn.text = "删除"
+            btn.setTextColor(ContextCompat.getColor(this, R.color.bad_text))
+            btn.setOnClickListener {
+                val msg = MySitesStore.removeSite(this, s)
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                afterDefaultListChange(btn.tag as String, rowIndex)
+            }
+        } else if (!MySitesStore.canCollect(s)) {
+            // 要配套 jar / 本地代理才跑得起来的站，收进 Default 会跟已有站互相顶掉，不给收录入口
+            btn.visibility = View.GONE
+        } else {
+            val has = MySitesStore.siteId(s) in collectedApis
+            btn.text = if (has) "已收录" else "收进Default"
+            btn.setTextColor(ContextCompat.getColor(this, R.color.pill_text))
+            btn.setOnClickListener {
+                val msg = MySitesStore.toggle(this, s)
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                afterDefaultListChange(btn.tag as String, rowIndex)
+            }
+        }
+        return row
     }
 
     /**

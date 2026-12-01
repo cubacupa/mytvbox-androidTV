@@ -654,16 +654,38 @@
                         android:layout_marginTop="14dp"
                         android:background="@color/line_faint" />
 
-                    <!-- 豆瓣和网盘登录 -->
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
+                    <!-- 豆瓣和网盘登录：所有网盘都进同一个登录页，入口放标题右边 -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="34dp"
                         android:layout_marginTop="14dp"
                         android:layout_marginBottom="8dp"
-                        android:text="豆瓣和网盘登录"
-                        android:textColor="@color/text_body"
-                        android:textSize="13.5sp"
-                        android:textStyle="bold" />
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:text="豆瓣和网盘登录"
+                            android:textColor="@color/text_body"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/netLoginManage"
+                            android:layout_width="wrap_content"
+                            android:layout_height="30dp"
+                            android:background="@drawable/pill_bg"
+                            android:clickable="true"
+                            android:focusable="true"
+                            android:gravity="center"
+                            android:paddingStart="14dp"
+                            android:paddingEnd="14dp"
+                            android:text="管理"
+                            android:textColor="@color/pill_text"
+                            android:textSize="12sp" />
+                    </LinearLayout>
 
                     <LinearLayout
                         android:id="@+id/netLoginList"

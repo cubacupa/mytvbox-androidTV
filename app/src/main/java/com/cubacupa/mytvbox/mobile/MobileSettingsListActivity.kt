@@ -55,7 +55,9 @@ class MobileSettingsListActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.setBackgroundColor(MUi.color(this, R.color.m_bg))
         setContentView(root)
-        root.addView(MUi.header(this, titleOf(kind), back = { finish() }))
+        // 所有网盘都进同一个登录页，管理入口放标题右边，列表里只显示状态
+        root.addView(MUi.header(this, titleOf(kind), back = { finish() },
+            action = if (kind == NETDISK) "管理" to { NetLoginActivity.open(this) } else null))
 
         val scroll = NestedScrollView(this)
         body = LinearLayout(this).apply {
@@ -277,19 +279,17 @@ class MobileSettingsListActivity : AppCompatActivity() {
     // ---------- 豆瓣和网盘 ----------
 
     private fun renderNetDisks() {
-        note("扫码登录一次，各站共用；换接口不用重新登录")
+        note("扫码登录一次，各站共用；换接口不用重新登录。点右上角「管理」进登录页")
         val card = listCard()
         for (d in NetLoginActivity.ALL_DISKS) {
             val on = NetLoginActivity.isLogged(this, d)
-            val row = rowBox().apply {
-                isClickable = true
-                setOnClickListener { NetLoginActivity.open(this@MobileSettingsListActivity, d.key) }
-            }
-            row.addView(twoLine(d.name, if (on) "已登录" else "未登录", on))
-            row.addView(MUi.text(this, if (on) "管理" else "登录", 12f, R.color.m_accent).apply {
-                gravity = Gravity.CENTER
-                setPadding(MUi.dp(this@MobileSettingsListActivity, 12), 0, MUi.dp(this@MobileSettingsListActivity, 4), 0)
+            val row = rowBox()
+            row.addView(MUi.text(this, d.name, 13f, R.color.m_text).apply {
+                layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
+                isSingleLine = true
             })
+            row.addView(MUi.text(this, if (on) "已登录" else "未登录", 12f,
+                if (on) R.color.m_accent else R.color.m_text_3))
             card.addView(row)
         }
         body.addView(card)
