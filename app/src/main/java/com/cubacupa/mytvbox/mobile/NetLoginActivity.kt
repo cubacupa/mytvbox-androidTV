@@ -22,10 +22,13 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.cubacupa.mytvbox.AliQrLogin
 import com.cubacupa.mytvbox.BaiduQr
+import com.cubacupa.mytvbox.ChipFlowLayout
 import com.cubacupa.mytvbox.CloudQrLogin
 import com.cubacupa.mytvbox.DoubanQrLogin
 import com.cubacupa.mytvbox.DoubanStore
+import com.cubacupa.mytvbox.LoginHoldService
 import com.cubacupa.mytvbox.NetDiskLogin
+import com.cubacupa.mytvbox.P115QrPage
 import com.cubacupa.mytvbox.R
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -64,7 +67,7 @@ class NetLoginActivity : AppCompatActivity() {
     private lateinit var disk: NetDiskLogin.Disk
     private lateinit var web: WebView
     private lateinit var status: TextView
-    private lateinit var chipsBox: LinearLayout
+    private lateinit var chipsBox: ChipFlowLayout
     private lateinit var qrView: LinearLayout
     private lateinit var loggedView: LinearLayout
     private lateinit var qrImage: ImageView
@@ -96,10 +99,11 @@ class NetLoginActivity : AppCompatActivity() {
         root.addView(MUi.header(this, "豆瓣和网盘登录", back = { finish() },
             action = "完成" to { checkLogin(); finish() }))
 
-        chipsBox = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        // 六家一行排不下就换行，手机上别硬挤成一条超出屏幕
+        chipsBox = ChipFlowLayout(this).apply {
+            centerRows = true
             setPadding(MUi.dp(this@NetLoginActivity, 14), MUi.dp(this@NetLoginActivity, 8),
-                MUi.dp(this@NetLoginActivity, 14), MUi.dp(this@NetLoginActivity, 8))
+                MUi.dp(this@NetLoginActivity, 14), MUi.dp(this@NetLoginActivity, 2))
         }
         root.addView(chipsBox)
 
@@ -139,6 +143,8 @@ class NetLoginActivity : AppCompatActivity() {
                         }
                         return
                     }
+                    // 115 页面把码画在 DOM 里，页面一加载完就抠出来画到原生 ImageView
+                    if (disk.key == "115") grab115()
                     checkLogin(silent = true)
                 }
             }
@@ -171,6 +177,9 @@ class NetLoginActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
             layoutParams = FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH)
             setPadding(0, MUi.dp(this@NetLoginActivity, 24), 0, 0)
+            // 115 的 WebView 要留在底下继续跑登录轮询，这层挡住它并挡住误触
+            setBackgroundColor(MUi.color(this@NetLoginActivity, R.color.m_bg))
+            isClickable = true
             visibility = View.GONE
         }
         qrView.addView(qrImage)
@@ -268,6 +277,9 @@ class NetLoginActivity : AppCompatActivity() {
     /** 已登录的直接显示状态，不再出码；未登录才直出二维码 */
     private fun loadDisk() {
         qrJob?.cancel()
+        qrGen++
+        // 切到别的网盘就把保活停掉，只有 115 需要
+        LoginHoldService.stop(this)
         if (isLogged(disk)) {
             web.visibility = View.GONE
             qrView.visibility = View.GONE
@@ -296,6 +308,20 @@ class NetLoginActivity : AppCompatActivity() {
                 qrView.visibility = View.VISIBLE
                 qrRefresh.setOnClickListener { loadDisk() }
                 startAliQr()
+            }
+            // 115：WebView 在底下跑官网自己的登录轮询，码抠出来放大画在原生视图上
+            "115" -> {
+                web.visibility = View.VISIBLE
+                qrView.visibility = View.VISIBLE
+                qrImage.setImageBitmap(null)
+                qrHint.text = "正在生成二维码…"
+                qrRefresh.setOnClickListener { loadDisk() }
+                status.text = "115 网盘：用 115 生活 App 扫码登录"
+                web.loadUrl(P115QrPage.HOME)
+                // 扫码必然要切到 115 App，本 App 一进后台就会被系统冻结，
+                // 网页那边的登录轮询跟着停摆 → 钉一个前台服务保命
+                LoginHoldService.start(this)
+                poll115()
             }
             else -> {
                 web.visibility = View.GONE
@@ -417,9 +443,7 @@ class NetLoginActivity : AppCompatActivity() {
                     if (on) R.color.m_accent else R.color.m_text_2))
                 gravity = Gravity.CENTER
                 setPadding(MUi.dp(this@NetLoginActivity, 12), 0, MUi.dp(this@NetLoginActivity, 12), 0)
-                layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.dp(this@NetLoginActivity, 34)).apply {
-                    marginEnd = MUi.dp(this@NetLoginActivity, 8)
-                }
+                layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.dp(this@NetLoginActivity, 34))
                 background = MUi.round(this@NetLoginActivity,
                     MUi.color(this@NetLoginActivity, if (on) R.color.m_accent_soft else R.color.m_surface),
                     17, MUi.color(this@NetLoginActivity, if (on) R.color.m_accent else R.color.m_line))
@@ -443,6 +467,76 @@ class NetLoginActivity : AppCompatActivity() {
         }
     }
 
+    /** 刷新一次就作废上一次抠码的回调，避免旧码盖掉新码 */
+    private var qrGen = 0
+
+    /** 把 115 页面里的码抠出来放大画到原生 ImageView，屏幕大小与网页布局无关 */
+    private fun grab115() {
+        val gen = ++qrGen
+        P115QrPage.grab(web) qr@{ bmp ->
+            if (gen != qrGen || isFinishing || isDestroyed) return@qr
+            // 页面加载期间可能已经扫码成功，别把状态又盖回「等待扫码」
+            if (isLogged(disk)) return@qr
+            if (bmp == null) {
+                // 抠不出来就退回网页本身，至少还能扫，别让人对着空白屏
+                qrView.visibility = View.GONE
+                web.visibility = View.VISIBLE
+                status.text = "115 网盘：请直接在页面上扫码"
+                return@qr
+            }
+            qrImage.setImageBitmap(bmp)
+            qrHint.text = "用 115 生活 App 扫码，扫完回到本页"
+            status.text = "115 网盘：等待扫码"
+        }
+    }
+
+    /**
+     * 115 扫码成功后不会跳页面（就在原地刷成「已登录」），只能自己盯 cookie。
+     * 二维码约两分钟失效，但**不能定时整页重载**：用户是拿 115 App 扫截图里的码，
+     * 重载会换掉 uid，那次确认就落在旧码上白扫了。只有在前台盯着屏幕时，
+     * 确认码已经放了很久才换一张。
+     */
+    private fun poll115() {
+        qrJob?.cancel()
+        qrJob = lifecycleScope.launch {
+            var ticks = 0
+            var shownAt = 0
+            var reloads = 0
+            while (isActive && ticks < 300) {
+                delay(2000)
+                ticks++
+                if (!isActive) return@launch
+                // 成功后 checkLogin 里会 cancel 掉本协程
+                checkLogin(silent = true)
+                if (isLogged(disk)) return@launch
+                if (shownAt == 0 && qrImage.drawable != null) shownAt = ticks
+                // 前台盯着超过 4 分钟还没扫，才换一张；最多换两次
+                if (paused) continue
+                if (shownAt > 0 && ticks - shownAt >= 120 && reloads < 2) {
+                    reloads++
+                    shownAt = 0
+                    qrHint.text = "二维码已过期，正在换新的…"
+                    web.reload()
+                }
+            }
+        }
+    }
+
+    /** 切到 115 App 期间这里是 true，别趁用户不在偷偷换码 */
+    private var paused = false
+
+    override fun onPause() {
+        paused = true
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        paused = false
+        // 从 115 App 切回来：立刻看一眼，扫码成功的话这里就能显示出来
+        if (::disk.isInitialized && disk.key == "115" && !isLogged(disk)) checkLogin(silent = true)
+    }
+
     private fun checkLogin(silent: Boolean = false) {
         val js = """(function(){
             var c = document.cookie || '';
@@ -464,6 +558,7 @@ class NetLoginActivity : AppCompatActivity() {
                 if (NetDiskLogin.matches(disk, page) || NetDiskLogin.matches(disk, jar)) {
                     val was = isLogged(disk)
                     markLogged(disk)
+                    LoginHoldService.stop(this@NetLoginActivity)
                     qrJob?.cancel()
                     web.visibility = View.GONE
                     qrView.visibility = View.GONE
@@ -483,6 +578,7 @@ class NetLoginActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         qrJob?.cancel()
+        LoginHoldService.stop(this)
         try {
             web.destroy()
         } catch (_: Throwable) {

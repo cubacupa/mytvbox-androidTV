@@ -64,6 +64,8 @@ class PlayerActivity : AppCompatActivity() {
 
     /** 每次重建播放器 ++，所有回调入口先比代次 */
     private var gen = 0
+    /** 已经就「限速卡顿」提示过的代次，切集重新算 */
+    private var stuck115Gen = -1
     private var resolveJob: Job? = null
     /** 音轨提示每部片只说一次 */
     private var audioWarned = false
@@ -315,6 +317,11 @@ class PlayerActivity : AppCompatActivity() {
      * 所以看到这类音轨先说一句，省得以为是 App 坏了。
      */
     private fun checkAudio(p: ExoPlayer, tracks: Tracks) {
+        val vids = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+            .flatMap { gr -> (0 until gr.length).map { gr.getTrackFormat(it) } }
+        Trace.i(TAG, "video 轨=${vids.size} " + (vids.firstOrNull()?.let {
+            "${it.width}x${it.height} ${it.sampleMimeType} transfer=${it.colorInfo?.colorTransfer}"
+        } ?: "无"))
         val fmts = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
             .flatMap { gr -> (0 until gr.length).map { gr.getTrackFormat(it) } }
         if (fmts.isEmpty()) return
@@ -334,6 +341,23 @@ class PlayerActivity : AppCompatActivity() {
         return u.contains("pcs.baidu.com") || u.contains("baidupcs.com") ||
             u.contains("quark.cn") || u.contains("uc.cn") ||
             u.contains("aliyundrive") || u.contains("alipan.com")
+    }
+
+    private fun is115Stream(): Boolean {
+        val u = url.lowercase()
+        return u.contains("115.com") || u.contains("115cdn.com")
+    }
+
+    /**
+     * 115 账号限速时画面会一直转圈，不是片子坏了。缓冲超过 8 秒说一句，
+     * 每集只提一次（换集 gen 变了重新算）。
+     */
+    private val stuck115Tip = Runnable {
+        val p = player ?: return@Runnable
+        if (stuck115Gen == gen || p.playbackState != Player.STATE_BUFFERING) return@Runnable
+        stuck115Gen = gen
+        Trace.i(TAG, "115 限速卡顿提示")
+        showHint("115 账号限速，卡就换个片源看", 5_000)
     }
 
     /**
@@ -701,7 +725,12 @@ class PlayerActivity : AppCompatActivity() {
 
             override fun onPlaybackStateChanged(state: Int) {
                 if (g != gen) return
+                hintView.removeCallbacks(stuck115Tip)
                 when (state) {
+                    Player.STATE_BUFFERING -> {
+                        if (is115Stream()) hintView.postDelayed(stuck115Tip, 8_000)
+                    }
+
                     Player.STATE_READY -> {
                         if (!seekedOnReady) {
                             seekedOnReady = true

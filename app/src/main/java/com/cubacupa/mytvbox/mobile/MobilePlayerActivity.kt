@@ -59,6 +59,8 @@ class MobilePlayerActivity : AppCompatActivity() {
     /** 用户主动唤出过控制条才用长超时；刚进播放页没人要操作，尽快收起 */
     private var controlsTouched = false
     private var gen = 0
+    /** 已经就「限速卡顿」提示过的代次，切集重新算 */
+    private var stuck115Gen = -1
     private var resolveJob: Job? = null
     private lateinit var prevBtn: TextView
     private lateinit var nextBtn: TextView
@@ -353,6 +355,7 @@ class MobilePlayerActivity : AppCompatActivity() {
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (g != gen) return
+                handler.removeCallbacks(stuck115Tip)
                 if (state == Player.STATE_READY) {
                     spinner.visibility = View.GONE
                     patchStrayTitle()
@@ -361,6 +364,9 @@ class MobilePlayerActivity : AppCompatActivity() {
                         if (!PlayerEngine.fixOvershoot(p, saved)) showHint("从 ${fmt(saved)} 继续播放")
                     }
                 } else if (state == Player.STATE_ENDED) onCompleted()
+                else if (state == Player.STATE_BUFFERING && is115Stream()) {
+                    handler.postDelayed(stuck115Tip, 8_000)
+                }
             }
             override fun onPlayerError(error: PlaybackException) {
                 if (g != gen) return
@@ -620,6 +626,23 @@ class MobilePlayerActivity : AppCompatActivity() {
         val next = (cur + (delta * max).toInt()).coerceIn(0, max)
         audio.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0)
         showHint("音量 ${Math.round(next * 100f / max)}%")
+    }
+
+    private fun is115Stream(): Boolean {
+        val u = url.lowercase()
+        return u.contains("115.com") || u.contains("115cdn.com")
+    }
+
+    /** 115 账号限速时一直转圈，缓冲超 8 秒提一句，每集只提一次 */
+    private val stuck115Tip = Runnable {
+        val p = player ?: return@Runnable
+        if (stuck115Gen == gen || p.playbackState != Player.STATE_BUFFERING) return@Runnable
+        stuck115Gen = gen
+        Trace.i(TAG, "115 限速卡顿提示")
+        hintView.text = "115 账号限速，卡就换个片源看"
+        hintView.visibility = View.VISIBLE
+        handler.removeCallbacks(hideHint)
+        handler.postDelayed(hideHint, 4_000)
     }
 
     private fun showHint(s: String) {

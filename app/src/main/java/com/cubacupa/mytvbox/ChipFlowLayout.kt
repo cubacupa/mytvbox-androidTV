@@ -15,6 +15,9 @@ class ChipFlowLayout @JvmOverloads constructor(
     private val gapH = (8 * resources.displayMetrics.density).toInt()
     private val gapV = (10 * resources.displayMetrics.density).toInt()
 
+    /** 行内宽度不足整行时是否居中（搜索历史默认左对齐，登录页的网盘胶囊居中更好看） */
+    var centerRows: Boolean = false
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val widthSize = MeasureSpec.getSize(widthMeasureSpec)
         val available = (widthSize - paddingLeft - paddingRight).coerceAtLeast(0)
@@ -44,22 +47,34 @@ class ChipFlowLayout @JvmOverloads constructor(
 
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         val available = (r - l - paddingLeft - paddingRight).coerceAtLeast(0)
-        var x = paddingLeft
+        var i = 0
         var y = paddingTop
-        var rowHeight = 0
-        for (i in 0 until childCount) {
-            val child = getChildAt(i)
-            if (child.visibility == View.GONE) continue
-            val w = child.measuredWidth
-            val h = child.measuredHeight
-            if (x > paddingLeft && x + w > paddingLeft + available) {
-                x = paddingLeft
-                y += rowHeight + gapV
-                rowHeight = 0
+        while (i < childCount) {
+            // 先把同一行的收齐，才知道这一行有多宽、要不要居中
+            val row = ArrayList<View>(childCount)
+            var rowWidth = 0
+            var rowHeight = 0
+            while (i < childCount) {
+                val child = getChildAt(i)
+                if (child.visibility == View.GONE) {
+                    i++
+                    continue
+                }
+                val w = child.measuredWidth
+                if (row.isNotEmpty() && rowWidth + gapH + w > available) break
+                rowWidth += (if (row.isEmpty()) 0 else gapH) + w
+                if (child.measuredHeight > rowHeight) rowHeight = child.measuredHeight
+                row.add(child)
+                i++
             }
-            child.layout(x, y, x + w, y + h)
-            x += w + gapH
-            if (h > rowHeight) rowHeight = h
+            if (row.isEmpty()) break
+            var x = paddingLeft +
+                if (centerRows) ((available - rowWidth) / 2).coerceAtLeast(0) else 0
+            for (child in row) {
+                child.layout(x, y, x + child.measuredWidth, y + child.measuredHeight)
+                x += child.measuredWidth + gapH
+            }
+            y += rowHeight + gapV
         }
     }
 

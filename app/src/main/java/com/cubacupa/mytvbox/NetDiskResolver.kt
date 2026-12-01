@@ -90,12 +90,41 @@ object NetDiskResolver {
             u.contains("pan.baidu.com/s/") || u.contains("pan.baidu.com/share/init") ||
                 u.contains("pan.baidu.com/wap/init") -> "百度"
             u.contains("aliyundrive.com/s/") || u.contains("alipan.com/s/") -> "阿里云盘"
+            Regex("(?:^|//)(?:115cdn\\.com|115\\.com)/s/").containsMatchIn(u) -> "115"
             else -> null
         }
     }
 
+    /** 分享链属于哪个网盘，返回 NetDiskLogin 里的 key（详情页据此判断要不要先登录） */
+    fun diskKeyOf(url: String): String? = when (diskLabel(url)) {
+        "夸克" -> "quark"
+        "UC" -> "uc"
+        "百度" -> "baidu"
+        "阿里云盘" -> "ali"
+        "115" -> "115"
+        else -> null
+    }
+
+    /** 哪几家真的能在 App 里播起来；阿里云盘只支持查分享存活，不该拿登录去暗示能播 */
+    private val PLAYABLE_DISKS = setOf("quark", "uc", "baidu", "115")
+
+    /**
+     * 这条线路是不是「整条都是网盘分享链、而且对应网盘一个都没登录」。
+     *
+     * 只要还有一条地址能播就不拦：混着直链、或者其中某个网盘已登录（当备用源用），
+     * 都直接放行。阿里云盘不在可播列表里，也不参与判断。
+     */
+    fun needLoginFor(line: PlayLine, logged: (String) -> Boolean): NetDiskLogin.Disk? {
+        val urls = EpNames.urls(line)
+        if (urls.isEmpty()) return null
+        val keys = urls.map { diskKeyOf(it) ?: return null }   // 有非网盘地址 → 不拦
+        if (keys.any { it !in PLAYABLE_DISKS }) return null     // 含阿里等播不了的 → 不拦
+        if (keys.any { logged(it) }) return null
+        return NetDiskLogin.diskOf(keys.first())
+    }
+
     /** 从分享链提取标识。夸克/UC 是 /s/<pwd_id>，百度是 /s/1<surl> 或 share/init?surl= */
-    private enum class Disk { QUARK, UC, BAIDU, ALI, NONE }
+    private enum class Disk { QUARK, UC, BAIDU, ALI, P115, NONE }
 
     private fun detect(url: String): Pair<Disk, String> {
         val u = url.replace("http://", "https://")
@@ -110,6 +139,9 @@ object NetDiskResolver {
                 Disk.BAIDU to Regex("pan\\.baidu\\.com/s/1([^?]+)").find(u)!!.groupValues[1]
             Regex("(?:alipan|aliyundrive)\\.com/s/([A-Za-z0-9]+)").containsMatchIn(u) ->
                 Disk.ALI to Regex("(?:alipan|aliyundrive)\\.com/s/([A-Za-z0-9]+)").find(u)!!.groupValues[1]
+            // 115 分享码是 /s/<8~16 位小写字母数字>，提取码在 ?password=
+            Regex("(?:115cdn\\.com|115\\.com)/s/([A-Za-z0-9]{6,20})").containsMatchIn(u) ->
+                Disk.P115 to Regex("(?:115cdn\\.com|115\\.com)/s/([A-Za-z0-9]{6,20})").find(u)!!.groupValues[1]
             else -> Disk.NONE to ""
         }
     }
@@ -127,6 +159,7 @@ object NetDiskResolver {
                 Disk.UC -> resolveUc(id, fileIndex(pageUrl))
                 Disk.BAIDU -> resolveBaidu(pageUrl)
                 Disk.ALI -> resolveAli(id, pageUrl)
+                Disk.P115 -> resolve115(id, pageUrl)
                 else -> null
             }
         } catch (e: Throwable) {
@@ -150,6 +183,7 @@ object NetDiskResolver {
             when (disk) {
                 Disk.QUARK -> quarkVideos(id)
                 Disk.UC -> ucVideos(id)
+                Disk.P115 -> p115Videos(id, pageUrl)
                 else -> emptyList()
             }
         } catch (e: Throwable) {
@@ -268,6 +302,438 @@ object NetDiskResolver {
         }
     }
 
+    // ---------------- 115 ----------------
+    private const val P115_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+    private const val P115_REF = "https://115.com/"
+    private const val P115_API = "https://webapi.115.com"
+
+    /**
+     * 分享里的一个视频文件。
+     * - fid：分享内的文件 id，转「下载直链」要用它
+     * - uid：分享者 uid，同样给下载直链用
+     * - cid：所在目录 id（115 的文件项不带自己的 cid）
+     * - pickcode：只有自己网盘里的文件才有，分享里的文件通常为空
+     */
+    private data class P115File(
+        val name: String,
+        val pickcode: String,
+        val cid: String = "",
+        val fid: String = "",
+        val uid: String = "",
+    )
+
+    private fun p115Pwd(pageUrl: String): String =
+        Regex("[?&]password=([A-Za-z0-9]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+
+    private fun p115FileOf(o: JSONObject): P115File = P115File(
+        name = o.optString("n"),
+        pickcode = o.optString("pc").ifBlank { o.optString("pick_code") },
+        cid = o.optString("cid"),
+        fid = o.optString("fid").ifBlank { o.optString("file_id") },
+        uid = o.optString("uid").ifBlank { o.optString("user_id") },
+    )
+
+    /** 只看扩展名：目录项没有扩展名，文件项一定有 */
+    private fun p115IsFolder(o: JSONObject): Boolean = !o.optString("n").contains(VID_RE)
+
+    /**
+     * 115 分享目录 → 视频文件。
+     *
+     * 全走 share/snap：老的 share/list 接口已经下线（固定回「服务器开小差了」），
+     * snap 带 cid 就能列目录，登录后也不会多给 pickcode —— 分享里的文件本来就没有，
+     * 所以播放改走 share/downurl 拿直链，见 [p115PlayUrl]。
+     */
+    private fun p115Files(shareCode: String, pwd: String, ck: String): List<P115File> {
+        val pwdQ = if (pwd.isNotBlank()) "&receive_code=$pwd" else ""
+        val snap = JSONObject(get("$P115_API/share/snap?share_code=$shareCode&offset=0&limit=100$pwdQ",
+            ck, P115_UA, P115_REF))
+        if (!snap.optBoolean("state")) {
+            lastError = "115 分享打不开：" + snap.optString("error").ifBlank { "参数错误" }
+            Trace.i("netdisk", "115 snap 失败: ${snap.optString("error")}")
+            return emptyList()
+        }
+        val data = snap.optJSONObject("data") ?: return emptyList()
+        val root = data.optJSONArray("list") ?: JSONArray()
+        // 根目录里直接是视频（单文件分享）→ 直接取
+        var folderCid = ""
+        val direct = ArrayList<P115File>()
+        for (i in 0 until root.length()) {
+            val o = root.optJSONObject(i) ?: continue
+            if (p115IsFolder(o)) {
+                if (folderCid.isBlank()) folderCid = o.optString("cid")
+            } else {
+                direct += p115FileOf(o)
+            }
+        }
+        if (direct.isNotEmpty()) return direct
+        if (folderCid.isBlank()) return emptyList()
+
+        // 进文件夹列一层（另一个分享快照，匿名也能读）
+        val snapUrl = "$P115_API/share/snap?share_code=$shareCode&cid=$folderCid" +
+            "&offset=0&limit=200$pwdQ"
+        val inner = JSONObject(get(snapUrl, ck, P115_UA, P115_REF))
+        if (!inner.optBoolean("state")) {
+            lastError = "115 目录读取失败：" + inner.optString("error").ifBlank { "请稍后再试" }
+            Trace.i("netdisk", "115 snap cid 失败: ${inner.optString("error")}")
+            return emptyList()
+        }
+        val arr = inner.optJSONObject("data")?.optJSONArray("list") ?: JSONArray()
+        val out = ArrayList<P115File>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            if (p115IsFolder(o)) continue
+            out += p115FileOf(o)
+        }
+        // 集号优先，别按字符串排（S01E10 会排到 S01E2 前面）
+        out.sortBy { EpNames.episodeNo(it.name) ?: Int.MAX_VALUE }
+        Trace.i("netdisk", "115 分享 $shareCode 里 ${out.size} 个视频：${out.take(3).map { it.name }}")
+        return out
+    }
+
+    /**
+     * 115 播放地址。
+     *
+     * 自己网盘里的文件有 pickcode，直接要云端转码 HLS；分享里的文件没有 pickcode，
+     * 用 share/downurl 换一个带签名的文件直链，播放器按普通 mp4 播（服务端支持 Range）。
+     */
+    private data class P115Play(val url: String, val ua: String)
+
+    /**
+     * 115 现在按客户端识别下载请求：网页接口对分享文件一律回「当前版本过低 / 文件大小超出限制」，
+     * 只有 app 接口（proapi，请求体加密）才给真直链。取到的直链是按这个 UA 签的，
+     * 播放时必须原样带上。
+     */
+    private val P115_CLIENT_UAS = listOf(
+        "Mozilla/5.0 115disk/30.5.1",
+        "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/122.0.0.0 Safari/537.36 115Browser/35.0.2.6",
+    )
+
+    /** 在解密后的 JSON 里翻出第一个 http 地址（不同接口字段层级不一样） */
+    private fun findHttp(o: JSONObject): String {
+        val keys = o.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            when (val v = o.opt(k)) {
+                is String -> if (v.startsWith("http")) return v
+                is JSONObject -> findHttp(v).takeIf { it.isNotBlank() }?.let { return it }
+                is JSONArray -> for (i in 0 until v.length()) {
+                    val e = v.opt(i)
+                    if (e is JSONObject) {
+                        findHttp(e).takeIf { s -> s.isNotBlank() }?.let { return it }
+                    }
+                }
+            }
+        }
+        return ""
+    }
+
+    /** 解析各种 downurl 回执：data 可能是明文对象，也可能是加密串 */
+    private fun p115ParseDown(o: JSONObject, tag: String): P115Play? {
+        if (!o.optBoolean("state")) {
+            val err = o.optString("error").ifBlank { o.optString("msg") }
+            Trace.i("netdisk", "115 $tag 失败: $err ${o.optString("errno").ifBlank { o.optString("msg_code") }}")
+            if (err.contains("登录")) lastError = "115 登录已失效，在设置里重新登录后再点"
+            return null
+        }
+        val d = o.opt("data")
+        var dec: JSONObject? = null
+        if (d is JSONObject) dec = d
+        if (d is String) {
+            val plain = runCatching { P115Crypto.decrypt(d) }
+            Trace.i("netdisk", "115 $tag 解密明文: ${plain.getOrNull()?.take(200) ?: plain.exceptionOrNull()?.message}")
+            dec = plain.getOrNull()?.let { runCatching { JSONObject(it) }.getOrNull() }
+        }
+        if (dec == null) { Trace.i("netdisk", "115 $tag 解不开: ${o.toString().take(400)}"); return null }
+        val link = findHttp(dec)
+        if (link.isBlank()) { Trace.i("netdisk", "115 $tag 没有链接: ${dec.toString().take(160)}"); return null }
+        Trace.i("netdisk", "115 $tag 命中：${link.take(70)}")
+        return P115Play(link, P115_CLIENT_UAS[0])
+    }
+
+    /** 打 proapi 的 app 接口：请求体加密成 data 表单 */
+    private fun p115AppDownUrl(
+        payload: JSONObject, path: String, ck: String, tag: String,
+    ): P115Play? {
+        val body = runCatching { P115Crypto.encrypt(payload.toString()) }.getOrNull()
+        if (body.isNullOrBlank()) { Trace.i("netdisk", "115 $tag 加密失败"); return null }
+        // proapi 是另一套后端，按它自己的子域取 cookie（可能比 115.com 那份更全）
+        val useCk = cookie("proapi.115.com").ifBlank { ck }
+        val o = runCatching {
+            val req = Request.Builder().url("https://proapi.115.com$path")
+                .header("User-Agent", P115_CLIENT_UAS[0])
+                .header("Cookie", useCk)
+                .header("Referer", P115_REF)
+                .header("Origin", "https://115.com")
+                .header("Accept", "application/json, text/plain, */*")
+                .post(("data=" + enc(body)).toRequestBody(
+                    "application/x-www-form-urlencoded".toMediaType()))
+                .build()
+            JSONObject(client.newCall(req).execute().use { it.body?.string().orEmpty() })
+        }.getOrNull()
+        if (o == null) { Trace.i("netdisk", "115 $tag 无响应"); return null }
+        return p115ParseDown(o, tag)
+    }
+
+    /** 桌面端明文接口：参数直接带在 URL 上，不用加密体 */
+    private fun p115DesktopLink(f: P115File, shareCode: String, pwd: String, ck: String): P115Play? {
+        if (f.fid.isBlank()) return null
+        val u = StringBuilder("https://proapi.115.com/os_windows/2.0/share/downurl")
+            .append("?share_code=").append(enc(shareCode))
+            .append("&file_id=").append(enc(f.fid))
+            .append("&dl=1")
+        if (pwd.isNotBlank()) u.append("&receive_code=").append(enc(pwd))
+        val o = runCatching {
+            JSONObject(get(u.toString(), ck, P115_CLIENT_UAS[0], P115_REF))
+        }.getOrNull()
+        if (o == null) { Trace.i("netdisk", "115 桌面接口无响应"); return null }
+        return p115ParseDown(o, "桌面接口")
+    }
+
+    /** 分享文件直链（不用转存，直接拿下载地址） */
+    private fun p115ShareLink(f: P115File, shareCode: String, pwd: String, ck: String): P115Play? {
+        if (f.fid.isBlank()) { lastError = "115 文件标识缺失"; return null }
+        p115DesktopLink(f, shareCode, pwd, ck)?.let { return it }
+        val p = JSONObject()
+            .put("share_code", shareCode)
+            .put("file_id", f.fid)
+            .put("dl", 1)
+        if (pwd.isNotBlank()) p.put("receive_code", pwd)
+        return p115AppDownUrl(p, "/app/share/downurl", ck, "app分享")
+    }
+
+    /** 自己网盘文件的直链（按 pickcode） */
+    private fun p115PickLink(pc: String, ck: String): P115Play? {
+        val p = JSONObject().put("pickcode", pc)
+        val selfId = Regex("UID=([0-9]+)").find(ck)?.groupValues?.get(1).orEmpty()
+        if (selfId.isNotBlank()) p.put("user_id", selfId.toIntOrNull() ?: selfId)
+        return p115AppDownUrl(p, "/app/chrome/downurl", ck, "app自盘")
+    }
+
+    // ---------------- 115 转存再播 ----------------
+
+    /** 转存目标目录名（自己网盘根目录下的一个文件夹，便于识别和清理） */
+    private const val P115_IMPORT_DIR = "xhub"
+
+    @Volatile
+    private var p115ImportCid: String? = null
+
+    /** 取「转存目录」的 cid：有就复用，没有就建一个；建不出来退回根目录（空串） */
+    private fun p115ImportDir(ck: String): String {
+        p115ImportCid?.let { return it }
+        val ua = P115_CLIENT_UAS[0]
+        var cid = ""
+        // 115 的列目录接口现在只认 POST，GET 直接回 405
+        val ls = runCatching {
+            JSONObject(postForm("$P115_API/files",
+                mapOf("aid" to "1", "cid" to "0", "offset" to "0", "limit" to "1000",
+                    "show_dir" to "1", "o" to "user_ptime", "asc" to "0"),
+                ck, ua, P115_REF))
+        }.getOrNull()
+        val arr = ls?.optJSONArray("data")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                if (o.optString("n") == P115_IMPORT_DIR && o.optInt("fc", -1) == 0) {
+                    cid = o.optString("cid"); break
+                }
+            }
+        }
+        if (cid.isBlank()) {
+            val add = runCatching {
+                JSONObject(postForm("$P115_API/files/add",
+                    mapOf("pid" to "0", "cname" to P115_IMPORT_DIR), ck, ua, P115_REF))
+            }.getOrNull()
+            cid = add?.optString("cid").orEmpty()
+                .ifBlank { add?.optJSONObject("data")?.optString("cid").orEmpty() }
+            Trace.i("netdisk", "115 建转存目录 $P115_IMPORT_DIR -> $cid")
+        }
+        p115ImportCid = cid
+        return cid
+    }
+
+    /** 在自己网盘按文件名找同名视频，命中返回 pickcode（有就复用，不重复转存） */
+    private fun p115OwnPick(name: String, ck: String): String? {
+        if (name.isBlank()) return null
+        val o = runCatching {
+            JSONObject(get("$P115_API/files/search?aid=1&cid=0&offset=0&limit=20" +
+                "&search_value=${enc(name)}", ck, P115_CLIENT_UAS[0], P115_REF))
+        }.getOrNull() ?: return null
+        val arr = o.optJSONArray("data") ?: return null
+        for (i in 0 until arr.length()) {
+            val it = arr.optJSONObject(i) ?: continue
+            if (it.optString("n") != name) continue
+            val pc = it.optString("pc").ifBlank { it.optString("pick_code") }
+            if (pc.isNotBlank()) return pc
+        }
+        return null
+    }
+
+    /** 转存这一集到自己网盘；成功 true */
+    private fun p115Receive(shareCode: String, pwd: String, fileId: String, ck: String): Boolean {
+        val cid = p115ImportDir(ck)
+        val form = linkedMapOf("share_code" to shareCode, "file_id" to fileId)
+        if (pwd.isNotBlank()) form["receive_code"] = pwd
+        if (cid.isNotBlank()) form["cid"] = cid
+        val o = runCatching {
+            JSONObject(postForm("$P115_API/share/receive", form, ck, P115_CLIENT_UAS[0], P115_REF))
+        }.getOrNull()
+        if (o == null) { lastError = "115 转存无响应"; return false }
+        if (!o.optBoolean("state")) {
+            val err = o.optString("error").ifBlank { o.optString("msg") }
+            // 已经转过（同名）也算成功，后面按文件名找得到就行
+            Trace.i("netdisk", "115 转存回执: $err")
+            if (err.contains("已存在") || err.contains("已有")) return true
+            lastError = "115 转存失败：" + err.ifBlank { "未知原因" }
+            return false
+        }
+        Trace.i("netdisk", "115 转存成功: ${o.toString().take(160)}")
+        return true
+    }
+
+    /** 转存是异步落盘，按文件名轮询几次 */
+    private fun p115PollOwnPick(name: String, ck: String): String? {
+        repeat(4) { i ->
+            val pc = p115OwnPick(name, ck)
+            if (!pc.isNullOrBlank()) return pc
+            if (i < 3) runCatching { Thread.sleep(700L) }
+        }
+        return null
+    }
+
+    /** m3u8 主清单按客户端 UA 出，哪个 UA 能拿到 #EXTM3U 就用哪个；都拿不到返回 null */
+    private fun p115M3u8Ua(url: String, ck: String): String? {
+        for (ua in P115_CLIENT_UAS + P115_UA) {
+            var code = 0
+            val head = runCatching {
+                val req = Request.Builder().url(url)
+                    .header("User-Agent", ua).header("Cookie", ck).header("Referer", P115_REF)
+                    .get().build()
+                client.newCall(req).execute().use { r ->
+                    code = r.code
+                    r.body?.string()?.take(200).orEmpty()
+                }
+            }.getOrDefault("")
+            Trace.i("netdisk", "115 m3u8 试 ua=${ua.takeLast(18)} -> $code ${head.take(60)}")
+            if (head.contains("#EXTM3U")) return ua
+        }
+        return null
+    }
+
+    /**
+     * 用 pickcode 换原始文件直链（老下载接口，给的是带签名的 115 CDN 地址，支持 Range）。
+     * 走 app 客户端 UA 才放行，网页 UA 会被判「版本过低」。
+     */
+    private fun p115DownloadUrl(pc: String, ck: String): P115Play? {
+        for (ua in P115_CLIENT_UAS + P115_UA) {
+            val o = runCatching {
+                JSONObject(get("$P115_API/files/download?pickcode=$pc", ck, ua, P115_REF))
+            }.getOrNull() ?: continue
+            if (o.optBoolean("state")) {
+                val link = o.optString("file_url").ifBlank {
+                    o.optJSONObject("data")?.optString("url").orEmpty()
+                }
+                if (link.isNotBlank()) {
+                    Trace.i("netdisk", "115 download 命中 ua=${ua.takeLast(18)}：${link.take(70)}")
+                    return P115Play(link, ua)
+                }
+            }
+            Trace.i("netdisk", "115 download 试 ua=${ua.takeLast(18)} -> " +
+                o.optString("error").ifBlank { o.toString().take(120) })
+        }
+        return null
+    }
+
+    /** 直链路线走不通时：转存到自己网盘，播自己那份 */
+    private fun p115PlayViaSave(
+        f: P115File, shareCode: String, pwd: String, ck: String,
+    ): P115Play? {
+        if (f.fid.isBlank()) { lastError = "115 文件标识缺失"; return null }
+        var pc = p115OwnPick(f.name, ck)
+        if (!pc.isNullOrBlank()) {
+            Trace.i("netdisk", "115 网盘已有副本(${f.name.take(24)})，跳过转存")
+        } else {
+            if (!p115Receive(shareCode, pwd, f.fid, ck)) return null
+            pc = p115PollOwnPick(f.name, ck)
+        }
+        if (pc.isNullOrBlank()) {
+            lastError = "115 转存后没找到文件"
+            return null
+        }
+        // app 接口直链优先（原始文件，画质原样、支持拖动）
+        p115PickLink(pc, ck)?.let {
+            Trace.i("netdisk", "115 转存播放（app 直链）pc=$pc")
+            return it
+        }
+        p115DownloadUrl(pc, ck)?.let {
+            Trace.i("netdisk", "115 转存播放（网页直链）pc=$pc")
+            return it
+        }
+        val m3u8 = "https://115.com/api/video/m3u8/$pc.m3u8"
+        val ua = p115M3u8Ua(m3u8, ck)
+        if (ua != null) {
+            Trace.i("netdisk", "115 转存播放（转码流）pc=$pc")
+            return P115Play(m3u8, ua)
+        }
+        lastError = "115 取不到播放地址"
+        return null
+    }
+
+    private fun p115Videos(shareCode: String, pageUrl: String): List<String> {
+        val ck = cookie("115.com")
+        // 未登录也能靠 share/snap 拿到分集名（只是拿不到播放标识），
+        // 分集清单先显示对；真去播的时候 resolve115 会拦一次登录
+        val files = p115Files(shareCode, p115Pwd(pageUrl), ck)
+        return files.map { it.name }
+    }
+
+    /**
+     * 115 在线播放：拿 pickcode 请求云端转码 HLS 主清单。
+     * 直链形如 https://115.com/api/video/m3u8/<pickcode>.m3u8，
+     * 必须带登录 cookie + 固定 UA + Referer，否则 403。
+     */
+    private fun resolve115(shareCode: String, pageUrl: String): Result? {
+        val ck = cookie("115.com")
+        if (!ck.contains("UID") && !ck.contains("SEID")) {
+            lastError = "115 未登录"
+            lastTip = "115 网盘未登录，在设置里扫码登录后再点"
+            Trace.i("netdisk", "115 未登录")
+            return null
+        }
+        val files = p115Files(shareCode, p115Pwd(pageUrl), ck)
+        if (files.isEmpty()) {
+            if (lastError.isBlank()) lastError = "分享里没找到视频"
+            return null
+        }
+        // 单集封装会把文件 id 带在 #tvbox_fid= 上，优先按它精确定位；
+        // 整季一条分享链则按 #tvbox_fi=<序号> 取。id 对不上时用封装里的文件名兜底，
+        // 名称也对不上才退回序号——否则每一集都会落到第一个文件上。
+        val wantId = Regex("#tvbox_fid=([0-9A-Za-z]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val wantName = Regex("[#&]fn=([^&#]+)").find(pageUrl)?.groupValues?.get(1)
+            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }.orEmpty()
+        val pick = fileIndex(pageUrl)
+        val f = (if (wantId.isNotBlank()) files.firstOrNull { it.fid == wantId || it.cid == wantId } else null)
+            ?: (if (wantName.isNotBlank()) files.firstOrNull { it.name == wantName } else null)
+            ?: files.getOrNull(pick)
+            ?: files.firstOrNull() ?: return null
+        Trace.i("netdisk", "115 取第 ${pick + 1}/${files.size} 个：${f.name} fid=${f.fid} pc=${f.pickcode.length}字节")
+        // app 接口直接取分享文件的下载直链（不占网盘空间）；拿不到再转存播自己那份
+        val pwd = p115Pwd(pageUrl)
+        val play = p115ShareLink(f, shareCode, pwd, ck)
+            ?: p115PlayViaSave(f, shareCode, pwd, ck)?.also {
+                lastError = ""
+                lastTip = ""
+            }
+            ?: return null
+        val headers = mapOf(
+            "User-Agent" to play.ua,
+            "Referer" to P115_REF,
+            "Cookie" to ck,
+        )
+        return Result(play.url, headers)
+    }
+
     private fun get(url: String, ck: String, ua: String, referer: String): String {
         val req = Request.Builder().url(url)
             .header("User-Agent", ua)
@@ -343,7 +809,9 @@ object NetDiskResolver {
     private fun resolveQuark(pwdId: String, pick: Int = 0): Result? {
         var ck = cookie("pan.quark.cn")
         if (!ck.contains("__pus") && !ck.contains("__puus")) {
-            lastError = "夸克未登录"; Trace.i("netdisk", "夸克未登录"); return null
+            lastError = "夸克未登录"
+            lastTip = "夸克网盘未登录，在设置里扫码登录后再点"
+            Trace.i("netdisk", "夸克未登录"); return null
         }
         // 扫码登录只种了 __pus，取直链前必须补齐 __puus
         ck = withPuus("$quarkHost/member?pr=ucpro&fr=pc&uc_param_str=", ck, QUARK_UA, quarkHome)
@@ -723,7 +1191,9 @@ object NetDiskResolver {
     private fun resolveUc(pwdId: String, pick: Int = 0): Result? {
         var ck = cookie("drive.uc.cn")
         if (!ck.contains("__pus") && !ck.contains("__puus")) {
-            lastError = "UC 未登录"; Trace.i("netdisk", "UC 未登录"); return null
+            lastError = "UC 未登录"
+            lastTip = "UC 网盘未登录，在设置里扫码登录后再点"
+            Trace.i("netdisk", "UC 未登录"); return null
         }
         // UC 扫码登录只返回 __pus，__puus 要单独向 member 接口要，否则取直链 403
         ck = withPuus("$ucHost/member?pr=UCBrowser&fr=pc", ck, UC_UA, ucHome)
@@ -965,7 +1435,11 @@ object NetDiskResolver {
             ?: return null
         val pwd = Regex("[?&]pwd=([A-Za-z0-9]{4})").find(pageUrl)?.groupValues?.get(1).orEmpty()
         val ck = cookie("pan.baidu.com")
-        if (!ck.contains("BDUSS")) { lastError = "百度未登录"; Trace.i("netdisk", "百度未登录"); return null }
+        if (!ck.contains("BDUSS")) {
+            lastError = "百度未登录"
+            lastTip = "百度网盘未登录，在设置里扫码登录后再点"
+            Trace.i("netdisk", "百度未登录"); return null
+        }
 
         // bdstoken 从登录态接口取（页面里那个会过期）
         val st = try {

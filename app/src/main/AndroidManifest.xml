@@ -5,6 +5,9 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
+    <!-- 扫码等待期间钉住进程，别让系统冻结后页面轮询停摆 -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
@@ -60,6 +63,9 @@
         <activity android:name=".mobile.MobileSettingsActivity" android:exported="false"
             android:theme="@style/Theme.Mobile" android:screenOrientation="portrait"
             android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".mobile.MobileSettingsListActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile" android:screenOrientation="portrait"
+            android:windowSoftInputMode="adjustResize" />
         <activity android:name=".mobile.NetLoginActivity" android:exported="false"
             android:theme="@style/Theme.Mobile" android:screenOrientation="portrait"
             android:windowSoftInputMode="adjustResize" />
@@ -75,5 +81,7 @@
             android:theme="@style/Theme.Mobile.Player" android:launchMode="singleTop"
             android:screenOrientation="sensorLandscape"
             android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <service android:name=".LoginHoldService" android:exported="false" />
     </application>
 </manifest>

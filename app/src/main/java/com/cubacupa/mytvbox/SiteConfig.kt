@@ -209,7 +209,35 @@ object EpNames {
         val p = pairs(line)
         altLabels(p)?.let { return it }
         if (p.size <= 1) return listOf(FEATURE)
-        return p.mapIndexed { i, e -> e.second.ifBlank { "第${i + 1}集" } }
+        return p.mapIndexed { i, e -> epTitle(e.second, i) }
+    }
+
+    // 扩展名不一定在结尾：网盘站常给「[2.4GB]片名.S01E01....mp4【片名[全29集]】」
+    private val VID_EXT = Regex("\\.(mp4|mkv|m3u8|ts|avi|mov|flv|wmv|rmvb)(?:[^a-zA-Z0-9]|$)",
+        RegexOption.IGNORE_CASE)
+    /** 从文件名/集名里认出集号，认不出返回 null（排序用，别按字符串比 S01E10 和 S01E2） */
+    fun episodeNo(raw: String): Int? {
+        VID_SXXEXX.find(raw)?.let { return it.groupValues[2].toIntOrNull() }
+        VID_CN_EP.find(raw)?.let { return it.groupValues[1].toIntOrNull() }
+        return null
+    }
+
+    private val VID_SXXEXX = Regex("[Ss](\\d{1,2})[ ._-]?[Ee](\\d{1,3})")
+    private val VID_CN_EP = Regex("第\\s*(\\d{1,4})\\s*[集话話]")
+    // 「01.mp4」「12 - 标题.mp4」这种开头就是集号的
+    private val VID_LEAD_NUM = Regex("^\\s*(\\d{1,3})\\s*[.\\s_-]")
+
+    /**
+     * 集名本身就是网盘文件名时（115/夸克单集封装常见），从 SxxExx 或「第N集」里提出集号，
+     * 提不出就按顺序编号，避免选集栏整列都是长文件名。
+     */
+    private fun epTitle(raw: String, i: Int): String {
+        if (raw.isBlank()) return "第${i + 1}集"
+        VID_SXXEXX.find(raw)?.let { return "第${it.groupValues[2].toInt()}集" }
+        VID_CN_EP.find(raw)?.let { return "第${it.groupValues[1].toInt()}集" }
+        if (!VID_EXT.containsMatchIn(raw)) return raw
+        VID_LEAD_NUM.find(raw)?.let { return "第${it.groupValues[1].toInt()}集" }
+        return "第${i + 1}集"
     }
 
     /** 同一线路里每条地址分别来自不同网盘 → 它们是同一部片子的备用源，不是分集 */

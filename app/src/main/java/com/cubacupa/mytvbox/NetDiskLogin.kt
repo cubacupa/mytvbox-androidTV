@@ -23,6 +23,8 @@ object NetDiskLogin {
         Disk("quark", "夸克网盘", "https://pan.quark.cn/", listOf("__puus", "__pus")),
         Disk("uc", "UC 网盘", "https://drive.uc.cn/", listOf("__puus", "__pus")),
         Disk("ali", "阿里云盘", "https://www.aliyundrive.com/", listOf("access_token", "refresh_token")),
+        // 115 网页登录后种 UID/CID/SEID/KID 四件套，SEID 是会话凭证
+        Disk("115", "115 网盘", "https://115.com/", listOf("SEID", "KID")),
     )
 
     private const val PREFS = "netdisk_login"

@@ -102,9 +102,10 @@ class PlayLauncher(
                     Trace.i("play", "解开网盘封装: ${page.take(40)}… -> $unwrapped")
                     page = unwrapped
                 } else if (pluginMsg.isNotBlank() && page.length > 4 && !page.startsWith("http")) {
-                    // 插件明确拒绝（如「还没有配置 Cookie」），别把 base64 当 URL 送进 WebView 弹错误网页
-                    onStatus("这条线路需要插件配置网盘登录，换一条线路或来源")
-                    Toast.makeText(activity, "这条线路暂时无法解析，换一条线路或来源", Toast.LENGTH_LONG).show()
+                    // 插件明确拒绝，且这串东西也拆不出网盘分享链（拆得出的情况走上面的 unwrap）。
+                    // 别把 base64 当 URL 送进 WebView 弹错误网页，也别让用户去配插件。
+                    onStatus("这条线路的地址解不开，换一条线路")
+                    Toast.makeText(activity, "这条线路暂时播不了，换一条线路试试", Toast.LENGTH_LONG).show()
                     Trace.i("play", "插件拒绝: $pluginMsg")
                     return@launch
                 }
@@ -119,10 +120,11 @@ class PlayLauncher(
                 var headers = net.headers + extra
                 var finalUrl = net.url
                 var kind = ""
-                // 网盘分集标记（#tvbox_fi=N）会被 URL 解析当 fragment 丢掉，这里补回去
-                val fiTag = Regex("#tvbox_fi=\\d+").find(directUrl)?.value
-                    ?: Regex("#tvbox_fi=\\d+").find(page)?.value
-                if (fiTag != null && !finalUrl.contains("#tvbox_fi=")) finalUrl += fiTag
+                // 网盘分集标记（#tvbox_fi=N / 115 的 #tvbox_fid=<cid>&fn=<文件名>）会被 URL 解析当
+                // fragment 丢掉，这里补回去。fn 是文件名兜底，跟 cid 一起搬，不能只搬 cid。
+                val fiTag = Regex("#tvbox_fid?=[0-9A-Za-z]+(?:&fn=[^&\\s]+)?").find(directUrl)?.value
+                    ?: Regex("#tvbox_fid?=[0-9A-Za-z]+(?:&fn=[^&\\s]+)?").find(page)?.value
+                if (fiTag != null && !finalUrl.contains("#tvbox_fi")) finalUrl += fiTag
                 Trace.i("play", "page=$finalUrl parse=$parse headers=$headers")
 
                 // 网盘分享链：WebView 嗅探抓不到（唤起原生 App / 鉴权 XHR），
@@ -287,6 +289,21 @@ class PlayLauncher(
                     if (surl.isNotBlank() && pwd.isNotBlank())
                         "https://pan.baidu.com/s/1$surl?pwd=$pwd" else null
                 }
+                // 115：a=分享码 b=提取码 c=文件 cid d=文件名 e=大小
+                "pan115", "115" -> {
+                    val code = inner.optString("a")
+                    val pwd = inner.optString("b")
+                    val cid = inner.optString("c")
+                    val name = inner.optString("d")
+                    if (code.length !in 6..20) null else {
+                        val base = "https://115.com/s/$code" + if (pwd.isNotBlank()) "?password=$pwd" else ""
+                        // cid 有时对不上登录后列表里的 cid，把文件名也带上做兜底定位
+                        val tags = ArrayList<String>()
+                        if (cid.isNotBlank()) tags += "tvbox_fid=$cid"
+                        if (name.isNotBlank()) tags += "fn=" + java.net.URLEncoder.encode(name, "UTF-8")
+                        if (tags.isEmpty()) base else "$base#" + tags.joinToString("&")
+                    }
+                }
                 else -> null
             }
         }
@@ -337,7 +354,8 @@ class PlayLauncher(
 
         private val STREAM_KINDS = setOf("HLS", "MP4", "TS")
         private val NET_DISK = Regex(
-            "pan\\.baidu\\.com|pan\\.quark\\.cn|drive\\.uc\\.cn|www\\.aliyundrive\\.com|www\\.alipan\\.com",
+            "pan\\.baidu\\.com|pan\\.quark\\.cn|drive\\.uc\\.cn|www\\.aliyundrive\\.com|www\\.alipan\\.com" +
+                "|(?:^|//)(?:115cdn\\.com|115\\.com)/s/",
             RegexOption.IGNORE_CASE,
         )
         private fun isNetDiskShare(url: String) = NET_DISK.containsMatchIn(url)

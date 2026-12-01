@@ -54,7 +54,7 @@ class TvNetLoginActivity : AppCompatActivity() {
     private lateinit var disk: NetDiskLogin.Disk
     private lateinit var web: WebView
     private lateinit var status: TextView
-    private lateinit var chipsBox: LinearLayout
+    private lateinit var chipsBox: ChipFlowLayout
     private lateinit var qrImage: ImageView
     private lateinit var qrHint: TextView
     private lateinit var qrRefresh: TextView
@@ -100,6 +100,29 @@ class TvNetLoginActivity : AppCompatActivity() {
             layoutParams = FrameLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT)
         })
         header.addView(TextView(this).apply {
+            text = "清除登录"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(ContextCompat.getColor(this@TvNetLoginActivity, R.color.bad_text))
+            background = ContextCompat.getDrawable(this@TvNetLoginActivity, R.drawable.btn_ghost_bg)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                marginStart = dp(24)
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                clearLogged(disk)
+                web.clearCache(true)
+                Toast.makeText(this@TvNetLoginActivity, "已清除 ${disk.name} 登录", Toast.LENGTH_SHORT).show()
+                qrJob?.cancel()
+                renderChips()
+                loadDisk()
+            }
+        })
+        header.addView(TextView(this).apply {
             text = "✕ 关闭"
             textSize = 14f
             gravity = Gravity.CENTER
@@ -125,13 +148,11 @@ class TvNetLoginActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT)
         })
 
-        // 五家 chip：横排居中，遥控器左右可切焦点
-        chipsBox = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(10)
-            }
+        // 六家 chip：一行排不下就换行，别硬挤成一条超出屏幕
+        chipsBox = ChipFlowLayout(this).apply {
+            centerRows = true
+            setPadding(dp(28), 0, dp(28), dp(10))
+            layoutParams = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         root.addView(chipsBox)
 
@@ -174,6 +195,8 @@ class TvNetLoginActivity : AppCompatActivity() {
                         }
                         return
                     }
+                    // 115 页面把码画在 DOM 里，页面一加载完就抠出来画到原生 ImageView
+                    if (disk.key == "115") grab115()
                     checkLogin(silent = true)
                 }
             }
@@ -181,7 +204,7 @@ class TvNetLoginActivity : AppCompatActivity() {
         stage.addView(web)
 
         qrImage = ImageView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(300), dp(300)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(260), dp(260)).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
             }
             adjustViewBounds = true
@@ -213,6 +236,8 @@ class TvNetLoginActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
+            // 115 的 WebView 要留在底下继续跑登录轮询，这层得挡住它
+            setBackgroundColor(ContextCompat.getColor(this@TvNetLoginActivity, R.color.bg_root))
             visibility = View.GONE
         }
         qrView.addView(qrImage)
@@ -249,30 +274,6 @@ class TvNetLoginActivity : AppCompatActivity() {
         stage.addView(loggedView)
         root.addView(stage)
 
-        // 底部：清除当前登录（遥控器可聚焦）
-        val clear = TextView(this).apply {
-            text = "清除当前登录"
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(ContextCompat.getColor(this@TvNetLoginActivity, R.color.bad_text))
-            background = ContextCompat.getDrawable(this@TvNetLoginActivity, R.drawable.btn_ghost_bg)
-            layoutParams = LinearLayout.LayoutParams(dp(200), dp(40)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(6)
-                bottomMargin = dp(14)
-            }
-            isClickable = true
-            isFocusable = true
-            setOnClickListener {
-                clearLogged(disk)
-                web.clearCache(true)
-                Toast.makeText(this@TvNetLoginActivity, "已清除 ${disk.name} 登录", Toast.LENGTH_SHORT).show()
-                qrJob?.cancel()
-                renderChips()
-                loadDisk()
-            }
-        }
-        root.addView(clear)
         setContentView(root)
 
         web.addJavascriptInterface(object {
@@ -322,6 +323,7 @@ class TvNetLoginActivity : AppCompatActivity() {
     /** 已登录的直接显示状态，不再出码 */
     private fun loadDisk() {
         qrJob?.cancel()
+        qrGen++
         if (isLogged(disk)) {
             web.visibility = View.GONE
             qrView.visibility = View.GONE
@@ -333,6 +335,7 @@ class TvNetLoginActivity : AppCompatActivity() {
             return
         }
         loggedView.visibility = View.GONE
+        web.isFocusable = true
         when (disk.key) {
             NetLoginActivity.DOUBAN_KEY -> {
                 web.visibility = View.GONE
@@ -351,6 +354,18 @@ class TvNetLoginActivity : AppCompatActivity() {
                 qrView.visibility = View.VISIBLE
                 qrRefresh.setOnClickListener { loadDisk() }
                 startAliQr()
+            }
+            // 115：WebView 在底下跑官网自己的登录轮询，码抠出来放大画在原生视图上
+            "115" -> {
+                web.visibility = View.VISIBLE
+                web.isFocusable = false
+                qrView.visibility = View.VISIBLE
+                qrImage.setImageBitmap(null)
+                qrHint.text = "正在生成二维码…"
+                qrRefresh.setOnClickListener { loadDisk() }
+                status.text = "115 网盘：用 115 生活 App 扫码登录"
+                web.loadUrl(P115QrPage.HOME)
+                poll115()
             }
             else -> {
                 web.visibility = View.GONE
@@ -470,9 +485,7 @@ class TvNetLoginActivity : AppCompatActivity() {
                 background = ContextCompat.getDrawable(this@TvNetLoginActivity,
                     if (on) R.drawable.btn_play_bg else R.drawable.btn_ghost_bg)
                 setPadding(dp(18), 0, dp(18), 0)
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply {
-                    marginEnd = dp(10)
-                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38))
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
@@ -496,6 +509,63 @@ class TvNetLoginActivity : AppCompatActivity() {
             status.text = if (disk.key == NetLoginActivity.DOUBAN_KEY)
                 "豆瓣：已登录，海报与评分会用登录态加载"
             else "${disk.name}：已登录，播放时会自动使用"
+        }
+    }
+
+    /** 刷新一次就作废上一次抠码的回调，避免旧码盖掉新码 */
+    private var qrGen = 0
+
+    /** 把 115 页面里的码抠出来放大画到原生 ImageView，屏幕大小与网页布局无关 */
+    private fun grab115() {
+        val gen = ++qrGen
+        P115QrPage.grab(web) qr@{ bmp ->
+            if (gen != qrGen || isFinishing || isDestroyed) return@qr
+            // 页面加载期间可能已经扫码成功，别把状态又盖回「等待扫码」
+            if (isLogged(disk)) return@qr
+            if (bmp == null) {
+                // 抠不出来就退回网页本身，至少还能扫，别让人对着空白屏
+                qrView.visibility = View.GONE
+                web.visibility = View.VISIBLE
+                web.isFocusable = true
+                status.text = "115 网盘：请直接在页面上扫码"
+                return@qr
+            }
+            qrImage.setImageBitmap(bmp)
+            qrHint.text = "请用 115 生活 App 扫码，登录后自动完成"
+            status.text = "115 网盘：等待扫码"
+        }
+    }
+
+    /**
+     * 115 扫码成功后不会跳页面（就在原地刷成「已登录」），只能自己盯 cookie。
+     * 二维码约两分钟失效，页面上的「点击刷新」遥控器够不着，所以定期整页重载换一张新的。
+     */
+    private fun poll115() {
+        qrJob?.cancel()
+        qrJob = lifecycleScope.launch {
+            var ticks = 0
+            var reloads = 0
+            while (isActive && ticks < 240) {
+                delay(2000)
+                ticks++
+                if (!isActive) return@launch
+                if (NetDiskLogin.hasCookies(disk)) {
+                    val was = isLogged(disk)
+                    NetDiskLogin.markLoggedIn(this@TvNetLoginActivity, disk)
+                    web.visibility = View.GONE
+                    qrView.visibility = View.GONE
+                    loggedView.visibility = View.VISIBLE
+                    status.text = "${disk.name}：已登录"
+                    renderChips()
+                    if (!was) Toast.makeText(this@TvNetLoginActivity, "${disk.name} 已登录", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                // 每 90 秒（3 分钟）换一张二维码，最多换 3 次，避免一直刷新打断扫码
+                if (ticks % 90 == 0 && reloads < 3) {
+                    reloads++
+                    web.reload()
+                }
+            }
         }
     }
 
