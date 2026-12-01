@@ -659,7 +659,7 @@ object NetDiskResolver {
     // ---------------- 115 转存再播 ----------------
 
     /** 转存目标目录名（自己网盘根目录下的一个文件夹，便于识别和清理） */
-    private const val P115_IMPORT_DIR = "xhub"
+    private const val P115_IMPORT_DIR = "mytvbox"
 
     @Volatile
     private var p115ImportCid: String? = null
