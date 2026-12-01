@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 入口中转页的启动窗口背景：黑底 + 居中应用图标。
+     冷启动第一帧由系统按清单里的主题直接绘制（此时进程还没起来，代码改不了），
+     所以这里必须定型，不能引用会随日夜变的 @color/m_bg —— 电视不跟随系统日夜，
+     m_bg 取到的是近白色，那就是「大白屏」的来源。 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@android:color/black" />
+    <item
+        android:width="96dp"
+        android:height="96dp"
+        android:drawable="@mipmap/ic_launcher"
+        android:gravity="center" />
+</layer-list>

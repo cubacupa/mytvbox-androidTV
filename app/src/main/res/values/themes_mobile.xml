@@ -19,9 +19,9 @@
         <item name="android:windowFullscreen">true</item>
     </style>
 
-    <!-- 入口中转，一闪而过 -->
+    <!-- 入口中转：冷启动第一帧就用这个背景，所以不能只是纯色，要带图标 -->
     <style name="Theme.Entry" parent="Theme.AppCompat.DayNight.NoActionBar">
-        <item name="android:windowBackground">@color/m_bg</item>
+        <item name="android:windowBackground">@drawable/entry_splash</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowLightStatusBar" tools:targetApi="m">@bool/system_bar_dark_icons</item>
     </style>
