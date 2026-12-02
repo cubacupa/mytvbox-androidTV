@@ -8,6 +8,7 @@ import com.cubacupa.mytvbox.ConfigRepository
 import com.cubacupa.mytvbox.KazumiApi
 import com.cubacupa.mytvbox.Site
 import com.cubacupa.mytvbox.SpiderEngine
+import com.cubacupa.mytvbox.SpiderProbe
 import com.cubacupa.mytvbox.Trace
 import com.cubacupa.mytvbox.TvConfig
 import com.cubacupa.mytvbox.Vod
@@ -64,7 +65,11 @@ internal class MobileRepo(private val activity: AppCompatActivity) {
                 }
                 applyConfig(cfg, src)
                 onState("加载 spider 引擎…")
-                val jr = SpiderEngine.load(activity, cfg.spider)
+                val sample = sites.firstOrNull { it.isSpider && it.spiderClass != null }
+                val jr = SpiderProbe.load(
+                    activity, cfg.spider,
+                    sampleClass = sample?.spiderClass, sampleExt = sample?.ext,
+                )
                 if (my != seq) return@launch
                 jarLoaded = jr.isSuccess
                 if (!jr.isSuccess) {

@@ -165,6 +165,8 @@ object ConfigRepository {
         val u = url.trim()
         val n = name.trim().ifBlank { labelOf(u) }
         prefs(ctx).edit().putString(KEY_URL, u).putString(KEY_NAME, n).apply()
+        // 换接口就忘掉上一份接口的「解析库跑不起来」判词，否则新接口会被旧的判词挡住
+        SpiderProbe.forget(ctx)
         if (u.isNotBlank()) remember(ctx, u, n)
     }
 

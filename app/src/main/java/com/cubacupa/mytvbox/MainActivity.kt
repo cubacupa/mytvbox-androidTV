@@ -34,6 +34,8 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
 
     private lateinit var status: TextView
+    /** 解析库故障提示只弹一次，别每次返回首页都盖一层 */
+    private var engineWarned = false
     private lateinit var siteBtn: TextView
     private lateinit var searchBtn: TextView
     private lateinit var filterBtn: TextView
@@ -446,7 +448,13 @@ class MainActivity : AppCompatActivity() {
             updateSiteBtn()
 
             lifecycleScope.launch {
-                val r = SpiderEngine.load(this@MainActivity, cfg.spider)
+                // 附带一个真实站点：试跑时把「初始化 + 真站点首页」都走一遍，
+                // 只崩在真正用站点那一刻的情况也能提前发现
+                val sample = spiderSites.firstOrNull { it.isSpider && it.spiderClass != null }
+                val r = SpiderProbe.load(
+                    this@MainActivity, cfg.spider,
+                    sampleClass = sample?.spiderClass, sampleExt = sample?.ext,
+                )
                 if (seq != loadSeq) return@launch
                 if (r.isSuccess) {
                     status.text = "jar 已加载 ✓  ${spiderSites.size} 个站点  ·  ${currentSite?.name ?: ""}"
@@ -495,17 +503,43 @@ class MainActivity : AppCompatActivity() {
                     if (fallback != null) {
                         currentSite = fallback
                         updateSiteBtn()
-                        status.text = "jar 加载失败：$msg · 已切到「${fallback.name}」"
+                        status.text = "$msg · 已切到「${fallback.name}」"
+                        notifyEngineProblem(msg)
                         loadHome(seq)
                     } else {
-                        status.text = "jar 加载失败：$msg"
-                        Toast.makeText(this@MainActivity, "jar 加载失败：$msg", Toast.LENGTH_LONG).show()
+                        status.text = msg
+                        notifyEngineProblem(msg)
                         Log.e("MainActivity", "jar load failed", r.exceptionOrNull())
                     }
                 }
             }
         } catch (e: Throwable) {
             status.text = "读配置失败：${e.message}"
+        }
+    }
+
+    /**
+     * 解析库起不来时说清楚「哪里坏了、现在还能看什么、怎么换」。
+     * 远程用户看不到日志，这一条提示就是他唯一的诊断信息，一次会话只弹一次。
+     */
+    private fun notifyEngineProblem(reason: String) {
+        if (engineWarned || isFinishing) return
+        engineWarned = true
+        val usable = spiderSites.count { CmsApi.isCms(it) || KazumiApi.isKazumi(it) }
+        val tail = if (usable > 0) {
+            "\n\n现在可用的是 $usable 个不依赖解析库的站点。"
+        } else {
+            "\n\n这个接口里的站点都依赖解析库，换一个接口才能正常看片。"
+        }
+        runCatching {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("接口解析库不可用")
+                .setMessage(
+                    "$reason$tail\n\n" +
+                        "换接口：设置 → 点播源\n重试解析库：设置 → 资源站 → 体检",
+                )
+                .setPositiveButton("知道了", null)
+                .show()
         }
     }
 

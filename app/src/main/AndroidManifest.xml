@@ -84,5 +84,10 @@
             android:configChanges="orientation|screenSize|keyboardHidden" />
 
         <service android:name=".LoginHoldService" android:exported="false" />
+        <!-- 接口解析库试跑用的独立进程：原生崩溃只死这一条，主进程照常活着 -->
+        <service
+            android:name=".SpiderProbeService"
+            android:exported="false"
+            android:process=":spiderprobe" />
     </application>
 </manifest>

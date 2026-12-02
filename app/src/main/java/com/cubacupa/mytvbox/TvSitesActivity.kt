@@ -371,7 +371,12 @@ class TvSitesActivity : AppCompatActivity() {
             if (spiderSites.isNotEmpty()) {
                 val spec = ConfigRepository.getSpiderSpec(this@TvSitesActivity)
                 if (!SpiderEngine.isLoaded()) {
-                    val r = SpiderEngine.load(this@TvSitesActivity, spec)
+                    val sample = spiderSites.firstOrNull { it.spiderClass != null }
+                    val r = SpiderProbe.load(
+                        this@TvSitesActivity, spec,
+                        sampleClass = sample?.spiderClass, sampleExt = sample?.ext,
+                        retry = true,   // 体检是用户主动点的手动操作，重跑一次试跑
+                    )
                     if (r.isFailure) {
                         val msg = "jar 载入失败"
                         spiderSites.forEach { spiderResults[it.key] = msg }
