@@ -33,6 +33,7 @@ object SpiderProbe {
 
     const val RESULT_FILE = "spider_probe.result"
     const val PID_FILE = "spider_probe.pid"
+    const val CRASH_FILE = "spider_crash.txt"
     const val ARG_SPIDER = "spider"
     const val ARG_BASE = "base"
     const val ARG_CLASS = "sampleClass"
@@ -45,12 +46,66 @@ object SpiderProbe {
     private fun pidFile(ctx: Context) = File(ctx.filesDir, PID_FILE)
 
     /** 原生库在本机跑不起来：这是「别再去主进程加载」的硬判词 */
-    class UnsupportedException :
-        Exception("接口的解析库在本机崩溃了（原生库不兼容这台设备的芯片/系统），已跳过加载")
+    class UnsupportedException(
+        /** 壳自己写的日志尾部：原生崩溃没有 Java 堆栈，这几行就是唯一的死因线索 */
+        val wexLog: String = "",
+    ) : Exception("接口的解析库在本机崩溃了（原生库不兼容这台设备的芯片/系统），已跳过加载")
 
     fun forget(ctx: Context) {
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().remove(KEY_VERDICT).apply()
     }
+
+    /**
+     * 壳自己会往 files/AiWex/logs 里写过程日志：ABI 判定、两个代理 so 的下载、本地代理起没起来。
+     * 原生崩溃没有 Java 堆栈，这几行就是唯一的死因线索。
+     *
+     * 只取本次试跑之后改动过的文件——否则拿到的是上一次成功运行的旧日志，反而误导。
+     */
+    private fun wexTail(ctx: Context, since: Long, linesPerFile: Int = 3): String {
+        val dir = File(ctx.filesDir, "AiWex/logs")
+        if (!dir.isDirectory) return ""
+        val all = runCatching {
+            dir.listFiles { f -> f.isFile && f.name.endsWith(".log") && f.lastModified() >= since - 3_000L }
+        }.getOrNull().orEmpty()
+        if (all.isEmpty()) return ""
+        // 路径里的包名占一整行，换成省略号，剩下的位置留给真正有用的内容
+        val norm = { s: String -> s.replace(ctx.packageName, "…") }
+        val java = all.filter { it.name.startsWith("NewWexJava") }.maxByOrNull { it.lastModified() }
+        val go = all.filterNot { it.name.startsWith("NewWexJava") }.maxByOrNull { it.lastModified() }
+        val sb = StringBuilder()
+        java?.let { f ->
+            tailOf(f, 6 * 1024).takeLast(linesPerFile).forEach {
+                sb.append("[java] ").append(norm(it).take(72)).append('\n')
+            }
+        }
+        go?.let { f ->
+            tailOf(f, 4 * 1024).takeLast(1).forEach {
+                sb.append("[go]   ").append(norm(it).take(72)).append('\n')
+            }
+        }
+        return sb.toString().trim()
+    }
+
+    /** 判词命中时不再试跑，但上次崩的死因还留在文件里，接着显示，别每次启动都变成「没有日志」 */
+    private fun lastCrashLog(ctx: Context, spec: String): String = runCatching {
+        val lines = File(ctx.filesDir, CRASH_FILE).readText().lines()
+        val which = lines.firstOrNull { it.startsWith("spec=") }?.removePrefix("spec=")
+        if (which != null && which != spec) return ""
+        lines.filter { it.isNotBlank() && !it.startsWith("time=") && !it.startsWith("spec=") }
+            .joinToString("\n")
+    }.getOrDefault("")
+
+    /** 从文件尾部读，不整份读进内存：低配盒子上这些日志能到几百 KB */
+    private fun tailOf(f: File, maxBytes: Int): List<String> = runCatching {
+        java.io.RandomAccessFile(f, "r").use { raf ->
+            val len = raf.length()
+            val start = (len - maxBytes).coerceAtLeast(0)
+            raf.seek(start)
+            val buf = ByteArray((len - start).toInt())
+            raf.readFully(buf)
+            String(buf, Charsets.UTF_8).lines().filter { it.isNotBlank() }
+        }
+    }.getOrDefault(emptyList())
 
     private fun sigOf(spec: String, base: String?): String =
         (base.orEmpty() + "|" + spec).hashCode().toString(16)
@@ -92,10 +147,11 @@ object SpiderProbe {
         val sig = sigOf(spec, baseUrl)
         if (retry) forget(ctx)
         if (verdictOf(ctx, sig) == "crash") {
-            if (!everOk(ctx)) return Result.failure(UnsupportedException())
+            if (!everOk(ctx)) return Result.failure(UnsupportedException(lastCrashLog(ctx, spec)))
             Trace.i("spider", "上次判词是崩溃，但本机曾成功加载过，忽略判词再试")
         }
         if (verdictOf(ctx, sig) == null) {
+            val trialAt = System.currentTimeMillis()
             var r = trial(ctx, spec, baseUrl, sampleClass, sampleExt)
             // 崩溃判定要连中两次才认账：一次可能是进程启动被打断，误判会把整批站点废掉
             if (r == "crash" && !everOk(ctx)) {
@@ -105,8 +161,17 @@ object SpiderProbe {
             when (r) {
                 "crash" -> {
                     saveVerdict(ctx, sig, "crash")
-                    Trace.i("spider", "试跑进程连续两次原生崩溃，标记本机不支持：$spec")
-                    return Result.failure(UnsupportedException())
+                    // 原生崩溃拿不到 Java 堆栈，但壳自己把过程写进了 files/AiWex/logs，
+                    // 把它最后几行带出来，用户截一张图就能定位死在哪一步
+                    val log = wexTail(ctx, trialAt)
+                    Trace.i("spider", "试跑进程连续两次原生崩溃，标记本机不支持：$spec\n$log")
+                    runCatching {
+                        File(ctx.filesDir, CRASH_FILE).writeText(
+                            "time=${System.currentTimeMillis()}\nspec=$spec\n\n" +
+                                log.ifBlank { "（壳没有留下日志）" },
+                        )
+                    }
+                    return Result.failure(UnsupportedException(log))
                 }
                 "ok" -> saveVerdict(ctx, sig, "ok")
                 // 只有「崩了」才拦。超时、Java 层报错都放行：那两种在主进程里本来就有

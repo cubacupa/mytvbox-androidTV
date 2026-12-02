@@ -494,7 +494,10 @@ class MainActivity : AppCompatActivity() {
                         loadHome(seq)
                     }
                 } else {
-                    val msg = r.exceptionOrNull()?.message ?: "未知错误"
+                    val err = r.exceptionOrNull()
+                    val msg = err?.message ?: "未知错误"
+                    // 原生崩溃没有堆栈，只有壳自己写的日志；有就带进弹窗，用户截图即可定位
+                    val detail = (err as? SpiderProbe.UnsupportedException)?.wexLog
                     // jar 挂了不代表整页没得看：CMS 站和 Kazumi 规则站都不依赖 jar。
                     // 优先守住用户当前站（若本来就不吃 jar），否则回落到第一个能用的站。
                     fun noJar(s: Site) = KazumiApi.isKazumi(s) || CmsApi.isCms(s)
@@ -504,12 +507,12 @@ class MainActivity : AppCompatActivity() {
                         currentSite = fallback
                         updateSiteBtn()
                         status.text = "$msg · 已切到「${fallback.name}」"
-                        notifyEngineProblem(msg)
+                        notifyEngineProblem(msg, detail)
                         loadHome(seq)
                     } else {
                         status.text = msg
-                        notifyEngineProblem(msg)
-                        Log.e("MainActivity", "jar load failed", r.exceptionOrNull())
+                        notifyEngineProblem(msg, detail)
+                        Log.e("MainActivity", "jar load failed", err)
                     }
                 }
             }
@@ -522,7 +525,7 @@ class MainActivity : AppCompatActivity() {
      * 解析库起不来时说清楚「哪里坏了、现在还能看什么、怎么换」。
      * 远程用户看不到日志，这一条提示就是他唯一的诊断信息，一次会话只弹一次。
      */
-    private fun notifyEngineProblem(reason: String) {
+    private fun notifyEngineProblem(reason: String, detail: String? = null) {
         if (engineWarned || isFinishing) return
         engineWarned = true
         val usable = spiderSites.count { CmsApi.isCms(it) || KazumiApi.isKazumi(it) }
@@ -531,11 +534,17 @@ class MainActivity : AppCompatActivity() {
         } else {
             "\n\n这个接口里的站点都依赖解析库，换一个接口才能正常看片。"
         }
+        // null = 这次故障不是原生崩溃，没有壳日志，别硬塞一行「没有日志」误导人
+        val log = when {
+            detail == null -> ""
+            detail.isBlank() -> "\n\n失败详情：壳没有留下日志（崩在加载库之前）"
+            else -> "\n\n失败详情：\n$detail"
+        }
         runCatching {
             android.app.AlertDialog.Builder(this)
                 .setTitle("接口解析库不可用")
                 .setMessage(
-                    "$reason$tail\n\n" +
+                    "$reason$log$tail\n\n" +
                         "换接口：设置 → 点播源\n重试解析库：设置 → 资源站 → 体检",
                 )
                 .setPositiveButton("知道了", null)
