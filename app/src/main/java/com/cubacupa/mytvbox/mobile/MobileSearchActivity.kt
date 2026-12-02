@@ -14,11 +14,23 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.cubacupa.mytvbox.KazumiApi
 import com.cubacupa.mytvbox.R
 import com.cubacupa.mytvbox.SearchHistory
+import com.cubacupa.mytvbox.Site
+import com.cubacupa.mytvbox.SiteProbe
 import com.cubacupa.mytvbox.Vod
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.IdentityHashMap
 
 /** 手机搜索页：搜索框 + 历史 chip + 单站/聚合，2 列结果 */
 class MobileSearchActivity : AppCompatActivity() {
@@ -31,10 +43,18 @@ class MobileSearchActivity : AppCompatActivity() {
     private lateinit var siteBtn: TextView
     private var siteKey = ""
     private var job: Job? = null
+    /** 每次搜索单独一套站点任务的作用域；页面不等它，换关键词 / 退出页面整批丢掉 */
+    private var worker: CoroutineScope? = null
+    /** 聚合时结果来自哪个站——点开详情必须回指原站，否则会拿当前站的 id 去别的站请求 */
+    private val siteOfVod = IdentityHashMap<Vod, String>()
     private val repo by lazy { MobileRepo(this) }
     private val adapter = ResultAdapter { openDetail(it) }
 
     companion object {
+        /** 同时在跑几个站：手机核多，8 条车道足够铺满又不至于把站点打爆 */
+        private const val AGG_CONCURRENCY = 8
+        /** 聚合总预算，到点收网 */
+        private const val AGG_BUDGET = 30_000L
         fun open(ctx: Context, siteKey: String = "") {
             ctx.startActivity(Intent(ctx, MobileSearchActivity::class.java).putExtra("siteKey", siteKey))
         }
@@ -132,8 +152,13 @@ class MobileSearchActivity : AppCompatActivity() {
         setContentView(root)
 
         repo.load()
-        repo.onReady = { siteBtn.text = "站点：${repo.current?.name ?: "全部"}" }
-        if (siteKey.isBlank()) siteKey = repo.current?.key.orEmpty()
+        // 没指定站点就是「全部站点」：标签必须和实际搜索范围一致，不能标着全部只搜当前站
+        fun syncSiteLabel() {
+            siteBtn.text = if (siteKey.isBlank()) "站点：全部"
+            else "站点：${repo.sites.firstOrNull { it.key == siteKey }?.name ?: "全部"}"
+        }
+        repo.onReady = { syncSiteLabel() }
+        syncSiteLabel()
     }
 
     private fun renderHistory() {
@@ -166,7 +191,7 @@ class MobileSearchActivity : AppCompatActivity() {
                 isClickable = true
                 setOnClickListener {
                     siteKey = key
-                    siteBtn.text = "站点：$label"
+                    siteBtn.text = if (key.isBlank()) "站点：全部" else "站点：$label"
                     (parent?.parent as? View)?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
                 }
             })
@@ -182,35 +207,103 @@ class MobileSearchActivity : AppCompatActivity() {
         if (key.isBlank()) { Toast.makeText(this, "请输入片名", Toast.LENGTH_SHORT).show(); return }
         SearchHistory.add(this, key)
         renderHistory()
-        status.text = "正在搜索「$key」…"
-        empty.visibility = View.GONE
+
+        // 「全部站点」= 真的全部：当前站排最前（最可能是这部片的来源），纯 XPath 规则站太慢，跳过
+        val pool = repo.sites.filter {
+            it.searchable && !(KazumiApi.isKazumi(it) && KazumiApi.ruleOf(it)?.isWebSearch == true)
+        }
+        val cur = repo.current?.takeIf { s -> pool.any { it.key == s.key } }
+        val targets = if (siteKey.isBlank()) {
+            listOfNotNull(cur) + pool.filter { it.key != cur?.key }
+        } else {
+            pool.filter { it.key == siteKey }
+        }
+        if (targets.isEmpty()) { status.text = "没有可用的资源站"; return }
+
         job?.cancel()
-        job = lifecycleScope.launch {
-            try {
-                val targets = if (siteKey.isBlank()) repo.sites.filter { it.searchable }.take(8)
-                else repo.sites.filter { it.key == siteKey }
-                val found = mutableListOf<Vod>()
-                for (s in targets) {
-                    try {
-                        found += repo.search(s, key, 1)
-                    } catch (_: Throwable) {
+        // 每个站跑在不挂在页面上的作用域里：spider 的 searchContent 是阻塞反射调用，
+        // 超时掐不断它，只能「到点就丢下」，否则一个死站能把整次搜索堵住
+        worker?.cancel()
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        worker = scope
+        siteOfVod.clear()
+        adapter.submit(emptyList())
+        empty.visibility = View.GONE
+        status.text = "搜索中…（0/${targets.size} 站）"
+
+        val chan = Channel<Pair<Site, List<Vod>?>>(Channel.UNLIMITED)
+        val gate = Semaphore(AGG_CONCURRENCY)
+        for (site in targets) {
+            scope.launch {
+                gate.acquire()
+                try {
+                    val ext = when (val p = SiteProbe.check(site)) {
+                        is SiteProbe.Result.Dead -> { chan.send(site to null); return@launch }
+                        is SiteProbe.Result.Live -> p.ext
+                        SiteProbe.Result.None -> site.ext
                     }
-                    if (found.size >= 80) break
+                    chan.send(site to searchOne(site, key, ext))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    chan.send(site to null)
+                } finally {
+                    gate.release()
                 }
-                adapter.submit(found)
-                empty.visibility = if (found.isEmpty()) View.VISIBLE else View.GONE
-                empty.text = "没有找到相关影片"
-                status.text = "搜索到 ${found.size} 部 · ${targets.size} 个站点"
-            } catch (e: Throwable) {
-                status.text = "搜索失败：${e.message}"
+            }
+        }
+
+        job = lifecycleScope.launch {
+            val found = ArrayList<Vod>()
+            var done = 0
+            val deadline = System.currentTimeMillis() + AGG_BUDGET
+            while (done < targets.size) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) break
+                val hit = withTimeoutOrNull(minOf(left, 500L)) { chan.receive() } ?: continue
+                done++
+                hit.second?.let { list ->
+                    list.forEach { siteOfVod[it] = hit.first.key }
+                    found.addAll(list)
+                    if (found.isNotEmpty()) adapter.submit(ArrayList(found))
+                }
+                status.text = "搜索中…（$done/${targets.size} 站）· 已找到 ${found.size} 部"
+            }
+            scope.cancel()
+            adapter.submit(found)
+            empty.text = "没有找到相关影片"
+            empty.visibility = if (found.isEmpty()) View.VISIBLE else View.GONE
+            val unfinished = targets.size - done
+            status.text = if (found.isEmpty()) {
+                "没有找到「$key」，换个关键词试试"
+            } else {
+                val bits = StringBuilder("「$key」· ${found.size} 部 · ${targets.size} 站")
+                if (unfinished > 0) bits.append(" · $unfinished 站未返回")
+                bits.toString()
             }
         }
     }
 
+    private suspend fun searchOne(site: Site, key: String, ext: String?): List<Vod> = when {
+        site.spiderClass != null && ext != null && ext != site.ext -> {
+            // 探活筛过镜像的站，按活着的镜像重拼一次 search
+            val copy = site.copy(ext = ext)
+            repo.search(copy, key, 1)
+        }
+        else -> repo.search(site, key, 1)
+    }
+
     private fun openDetail(v: Vod) {
-        val s = repo.sites.firstOrNull { it.key == siteKey } ?: repo.current
+        val want = siteOfVod[v] ?: siteKey
+        val s = repo.sites.firstOrNull { it.key == want } ?: repo.current
         if (s == null) { Toast.makeText(this, "未找到站点", Toast.LENGTH_SHORT).show(); return }
         MobileDetailActivity.open(this, s, v, repo.config)
+    }
+
+    override fun onDestroy() {
+        job?.cancel()
+        worker?.cancel()
+        super.onDestroy()
     }
 
     /** 结果卡片复用点播的样式，这里单独写一份避免耦合 View 内部类 */

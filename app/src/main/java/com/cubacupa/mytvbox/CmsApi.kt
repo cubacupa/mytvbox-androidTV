@@ -25,6 +25,13 @@ object CmsApi {
         .followRedirects(true)
         .build()
 
+    /** 聚合搜索专用：几十个站一起查，死站不能各占一个车道等 30 秒 */
+    private val quick = client.newBuilder()
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
+        .build()
+
     fun isCms(site: Site?): Boolean =
         site != null && site.type == 1 && site.api.startsWith("http", true)
 
@@ -36,7 +43,7 @@ object CmsApi {
         return base + (if (base.contains('?')) "&" else "?") + q
     }
 
-    private suspend fun fetch(u: String): String = withContext(Dispatchers.IO) {
+    private suspend fun fetch(u: String, c: OkHttpClient = client): String = withContext(Dispatchers.IO) {
         try {
             val req = Request.Builder()
                 .url(u)
@@ -46,7 +53,7 @@ object CmsApi {
                         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 )
                 .build()
-            client.newCall(req).execute().use { resp ->
+            c.newCall(req).execute().use { resp ->
                 resp.body?.string().orEmpty()
             }
         } catch (_: Throwable) {
@@ -170,7 +177,7 @@ object CmsApi {
             "${u.scheme}://${u.host}"
         }.getOrNull() ?: return@coroutineScope emptyList()
         val u = "$host/index.php/ajax/suggest?mid=1&wd=${URLEncoder.encode(key, "UTF-8")}&limit=50"
-        val txt = fetch(u)
+        val txt = fetch(u, quick)
         if (txt.isBlank()) return@coroutineScope emptyList()
         runCatching {
             val arr = JSONObject(txt).optJSONArray("list") ?: return@runCatching emptyList()
@@ -183,24 +190,20 @@ object CmsApi {
 
     suspend fun search(site: Site, key: String, page: Int): List<Vod> {
         if (key.isBlank()) return emptyList()
-        // 首页用 suggest 精确拿 id；翻页没有对应能力，只给第一页结果
-        if (page <= 1) {
-            val ids = suggestIds(site, key)
-            if (ids.isNotEmpty()) {
-                val txt = fetch(url(site, "ac" to "detail", "ids" to ids.joinToString(",")))
-                val list = runCatching {
-                    SpiderEngine.parseVodArray(JSONObject(txt).optJSONArray("list"))
-                }.getOrDefault(emptyList())
-                if (list.isNotEmpty()) return list
-            }
-        }
-        val txt = fetch(url(site, "ac" to "detail", "wd" to key, "pg" to page.toString()))
-        if (txt.isBlank()) return emptyList()
-        val all = runCatching {
+        // 一次请求搞定：wd 是标配，服务端不认时返回全站列表，这里按片名筛掉
+        val txt = fetch(url(site, "ac" to "detail", "wd" to key, "pg" to page.toString()), quick)
+        val direct = if (txt.isBlank()) emptyList() else runCatching {
             SpiderEngine.parseVodArray(JSONObject(txt).optJSONArray("list"))
+        }.getOrDefault(emptyList()).filter { it.name.contains(key, ignoreCase = true) }
+        if (direct.isNotEmpty() || page > 1) return direct
+        // 还没命中才走第二趟：suggest 拿 id 再按 ids 取详情（别名、简称、服务端不认 wd 的站靠这条）
+        val ids = suggestIds(site, key)
+        if (ids.isEmpty()) return emptyList()
+        val txt2 = fetch(url(site, "ac" to "detail", "ids" to ids.joinToString(",")), quick)
+        if (txt2.isBlank()) return emptyList()
+        return runCatching {
+            SpiderEngine.parseVodArray(JSONObject(txt2).optJSONArray("list"))
         }.getOrDefault(emptyList())
-        // 服务端不认 wd 时这里会拿到全站列表，只留片名真的对得上的
-        return all.filter { it.name.contains(key, ignoreCase = true) }
     }
 
     suspend fun detail(site: Site, id: String): Vod? {

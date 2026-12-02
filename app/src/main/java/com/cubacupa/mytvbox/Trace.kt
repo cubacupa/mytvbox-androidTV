@@ -20,10 +20,13 @@ object Trace {
 
     private fun write(tag: String, msg: String) {
         val f = file ?: return
-        try {
-            if (f.length() > 256 * 1024) f.writeText("")
-            f.appendText("${System.currentTimeMillis() % 100000} $tag $msg\n")
-        } catch (_: Throwable) {
+        // 搜索页会同时跑多个站，多线程一起写同一行会串行错乱，写的时候锁一下
+        synchronized(this) {
+            try {
+                if (f.length() > 256 * 1024) f.writeText("")
+                f.appendText("${System.currentTimeMillis() % 100000} $tag $msg\n")
+            } catch (_: Throwable) {
+            }
         }
     }
 }

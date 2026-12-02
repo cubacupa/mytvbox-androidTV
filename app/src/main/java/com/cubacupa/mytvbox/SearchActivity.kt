@@ -15,21 +15,32 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.IdentityHashMap
 
 /**
- * 搜索页：单站 / 最多 8 站串行聚合。历史存本机，每次搜索都记（含失败和零结果）。
+ * 搜索页：单站 / 全站并行聚合。历史存本机，每次搜索都记（含失败和零结果）。
  * 结果按分类名过家长锁；本页没有解锁入口，只提示去点播页解锁。
+ *
+ * 聚合不会无限等：每个站单独跑、单站不阻塞别人，总预算到点就收网，慢站记「未返回」。
  */
 class SearchActivity : AppCompatActivity() {
 
+    private data class Hit(val site: Site, val list: List<Vod>?, val ms: Long, val err: String? = null)
+
     companion object {
+        /** 同时跑几个站：这台盒子 4 核，8 个足够铺满又不至于把内存顶爆 */
+        private const val AGG_CONCURRENCY = 8
+        /** 聚合总预算，到点收网 */
+        private const val AGG_BUDGET = 30_000L
         fun open(ctx: Context) = ctx.startActivity(Intent(ctx, SearchActivity::class.java))
     }
 
@@ -51,6 +62,8 @@ class SearchActivity : AppCompatActivity() {
     private val doubanListener: () -> Unit = { adapter.refreshDouban() }
 
     private var job: Job? = null
+    /** 每次搜索单独一套站点任务的作用域，页面不等它，换关键词 / 退出页面时整批丢掉 */
+    private var worker: CoroutineScope? = null
     private var agg = false
     private var history: List<String> = emptyList()
     private var currentSite: Site? = null
@@ -105,6 +118,9 @@ class SearchActivity : AppCompatActivity() {
         backBtn.setOnClickListener { finish() }
         clearBtn.setOnClickListener { onClearHistory() }
 
+        // 行数（换行位置）随屏幕和文字长度变，布局完成后才能知道哪几个 chip 在第一行
+        historyFlow.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> tuneHistoryFocus() }
+
         currentSite = resolveSite()
         history = SearchHistory.load(this)
         renderAgg()
@@ -134,7 +150,7 @@ class SearchActivity : AppCompatActivity() {
         aggBtn.setTextColor(ContextCompat.getColor(
             this, if (on) R.color.on_accent else R.color.text_body,
         ))
-        siteChip.text = if (on) "聚合全部可用站点" else currentSite?.name ?: "未选站点"
+        siteChip.text = if (on) "聚合全部 ${usableSites().size} 个站点" else currentSite?.name ?: "未选站点"
     }
 
     private fun onClearHistory() {
@@ -163,7 +179,7 @@ class SearchActivity : AppCompatActivity() {
     /** 历史 chip：最大宽 168、高 36、圆角 18，聚焦橙底深字；Scroll 顶部对齐 */
     private fun renderHistory() {
         historyFlow.removeAllViews()
-        var prev: View? = null
+        var firstChip: View? = null
         for (w in history) {
             val chip = TextView(this).apply {
                 id = View.generateViewId()
@@ -182,20 +198,38 @@ class SearchActivity : AppCompatActivity() {
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, dp(36),
                 )
-                nextFocusUpId = R.id.searchInput
+                // 上下左右都不写死：同一行内的左右、跨行的上下交给系统按真实位置找。
+                // 以前每个 chip 都把「上」指到输入框，第二行往上永远回不到第一行。
+                // 只有第一行向上回输入框，由 tuneHistoryFocus() 在布局后补上。
             }
             chip.setOnClickListener {
                 input.setText(w)
                 doSearch(w)
             }
             historyFlow.addView(chip)
-            prev?.nextFocusDownId = chip.id
-            prev = chip
+            if (firstChip == null) firstChip = chip
         }
-        if (prev != null) {
-            clearBtn.nextFocusDownId = prev.id
-        } else {
-            clearBtn.nextFocusDownId = R.id.searchGrid
+        // 从「清空历史」往里进，落点必须是第一个（最近一次）关键词；以前指向 last，一进来就在末尾
+        clearBtn.nextFocusDownId = firstChip?.id ?: R.id.searchGrid
+        historyFlow.post { tuneHistoryFocus() }
+    }
+
+    /**
+     * 按真实行位置补焦点：第一行的 chip 向上回输入框，其余行清掉显式指向，
+     * 让方向键在历史区里按几何位置走（上一行 → 下一行）。
+     */
+    private fun tuneHistoryFocus() {
+        val n = historyFlow.childCount
+        if (n == 0) return
+        var firstRowTop = Int.MAX_VALUE
+        for (i in 0 until n) {
+            val v = historyFlow.getChildAt(i)
+            if (v.visibility == View.VISIBLE && v.top < firstRowTop) firstRowTop = v.top
+        }
+        if (firstRowTop == Int.MAX_VALUE) return
+        for (i in 0 until n) {
+            val v = historyFlow.getChildAt(i)
+            v.nextFocusUpId = if (v.top == firstRowTop) R.id.searchInput else View.NO_ID
         }
     }
 
@@ -215,10 +249,12 @@ class SearchActivity : AppCompatActivity() {
             status.text = "没有可用的资源站"
             return
         }
-        // 纯 XPath 规则一个站能拖十几秒，聚合时跳过；混合规则照常参与
+        // 纯 XPath 规则一个站能拖十几秒，聚合时跳过；混合规则照常参与。
+        // 聚合搜**全部**可用站点，当前正在看的站排最前（它最可能是你要找的那部片的来源）
+        val searchPool = sites.filterNot { KazumiApi.isKazumi(it) && KazumiApi.ruleOf(it)?.isWebSearch == true }
+        val cur = currentSite?.takeIf { s -> searchPool.any { it.key == s.key } }
         val targets = if (agg) {
-            sites.filterNot { KazumiApi.isKazumi(it) && KazumiApi.ruleOf(it)?.isWebSearch == true }
-                .take(8)
+            listOfNotNull(cur) + searchPool.filter { it.key != cur?.key }
         } else listOfNotNull(currentSite)
         if (targets.isEmpty()) {
             status.text = "没有可聚合的站点"
@@ -226,39 +262,77 @@ class SearchActivity : AppCompatActivity() {
         }
 
         job?.cancel()
+        // 每个站单独跑在一个不挂在页面上的作用域里：spider 的 searchContent 是阻塞反射调用，
+        // withTimeout 只能取消协程、掐不断卡在 socket 读上的那次调用；挂在页面上就会一直等它返回，
+        // 进度条永远停在那一站。改成「到点就丢下它」，页面按自己的节奏往前走。
+        worker?.cancel()
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        worker = scope
         siteOfVod.clear()
         adapter.submit(emptyList())
         empty.visibility = View.GONE
-        status.text = if (agg) "搜索中…（0/${targets.size}）" else "【${targets[0].name}】搜索 $wd…"
+        if (agg) siteChip.text = "聚合全部 ${targets.size} 个站点"
+        status.text = if (agg) "搜索中…（0/${targets.size} 站）" else "【${targets[0].name}】搜索 $wd…"
+
+        // 站点任务 → 页面：谁先回来先算谁，用通道而不是序号，慢站不堵后面
+        val chan = Channel<Hit>(Channel.UNLIMITED)
+        val gate = Semaphore(if (agg) AGG_CONCURRENCY else 1)
+        for (site in targets) {
+            scope.launch {
+                gate.acquire()
+                try {
+                    val t0 = System.currentTimeMillis()
+                    val list = when (val p = SiteProbe.check(site)) {
+                        is SiteProbe.Result.Dead -> { chan.send(Hit(site, null, 0, "镜像都连不上")); return@launch }
+                        is SiteProbe.Result.Live -> searchOne(site, wd, p.ext)
+                        SiteProbe.Result.None -> searchOne(site, wd, site.ext)
+                    }
+                    chan.send(Hit(site, list, System.currentTimeMillis() - t0))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    chan.send(Hit(site, null, 0, t.message ?: t.javaClass.simpleName))
+                } finally {
+                    gate.release()
+                }
+            }
+        }
 
         job = lifecycleScope.launch {
             val found = ArrayList<Vod>()
             var failed = 0
-            for ((i, site) in targets.withIndex()) {
-                if (!isActive) return@launch
-                val list = try {
-                    withTimeout(if (CmsApi.isCms(site)) 60_000L else 20_000L) {
-                        searchOne(site, wd)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
-                    failed++
-                    emptyList()
-                }
-                list.forEach { siteOfVod[it] = site.key }
-                found.addAll(list)
-                withContext(Dispatchers.Main) {
-                    status.text = if (agg && i + 1 < targets.size) {
-                        "搜索中…（${i + 1}/${targets.size}）${site.name}"
-                    } else {
-                        "【${site.name}】搜索 $wd…"
-                    }
-                }
-            }
-
+            var done = 0
             val pin = PinStore.get(this@SearchActivity)
             val open = PinStore.isVodUnlocked()
+            // 总预算：到点就收网，别为了最后一两个慢站让人干等
+            val deadline = System.currentTimeMillis() + if (agg) AGG_BUDGET else 25_000L
+            while (done < targets.size) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) break
+                val hit = withTimeoutOrNull(minOf(left, 500L)) { chan.receive() } ?: continue
+                done++
+                val list = hit.list
+                if (list == null) {
+                    failed++
+                    Trace.i("search", "${hit.site.key} 失败：${hit.err}")
+                } else {
+                    Trace.i("search", "${hit.site.key} ${list.size} 条 ${hit.ms}ms")
+                    list.forEach { siteOfVod[it] = hit.site.key }
+                    found.addAll(list)
+                }
+                // 边搜边出结果：不等全站跑完才显示
+                val partial = found.filterNot {
+                    PinStore.shouldHide(it.type.ifBlank { it.name }, pin, open)
+                }
+                if (partial.isNotEmpty()) adapter.submit(partial)
+                status.text = if (agg) {
+                    "搜索中…（$done/${targets.size} 站）${hit.site.name} · 已找到 ${partial.size} 条"
+                } else {
+                    "【${hit.site.name}】搜索 $wd…"
+                }
+            }
+            scope.cancel()
+            val unfinished = targets.size - done
             val shown = found.filterNot {
                 PinStore.shouldHide(it.type.ifBlank { it.name }, pin, open)
             }
@@ -267,11 +341,15 @@ class SearchActivity : AppCompatActivity() {
             status.text = when {
                 shown.isEmpty() && found.isNotEmpty() ->
                     "结果已按家长锁隐藏，解锁后可见"
+                shown.isEmpty() && failed > 0 ->
+                    "没有搜到结果：${failed} 站失败或超时，稍后再试"
                 shown.isEmpty() ->
                     "没有搜到结果，换个关键词或站点试试"
                 else -> {
-                    val suffix = if (failed > 0) " · $failed 站失败" else ""
-                    "「$wd」· ${shown.size} 条 · ${targets.size} 站$suffix"
+                    val bits = StringBuilder("「$wd」· ${shown.size} 条 · ${targets.size} 站")
+                    if (failed > 0) bits.append(" · $failed 站失败")
+                    if (unfinished > 0) bits.append(" · $unfinished 站未返回")
+                    bits.toString()
                 }
             }
             if (shown.isEmpty()) {
@@ -291,10 +369,10 @@ class SearchActivity : AppCompatActivity() {
         }
     }
 
-    private suspend fun searchOne(site: Site, wd: String): List<Vod> = when {
+    private suspend fun searchOne(site: Site, wd: String, ext: String? = site.ext): List<Vod> = when {
         KazumiApi.isKazumi(site) -> KazumiApi.search(this, site, wd)
         CmsApi.isCms(site) -> CmsApi.search(site, wd, 1)
-        site.spiderClass != null -> SpiderEngine.search(site.spiderClass!!, wd, site.ext)
+        site.spiderClass != null -> SpiderEngine.search(site.spiderClass!!, wd, ext)
         else -> emptyList()
     }
 
@@ -311,6 +389,7 @@ class SearchActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         job?.cancel()
+        worker?.cancel()
         DoubanStore.removeListener(doubanListener)
         handler.removeCallbacksAndMessages(null)
         super.onDestroy()
