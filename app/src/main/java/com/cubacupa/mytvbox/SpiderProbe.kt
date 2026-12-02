@@ -147,8 +147,16 @@ object SpiderProbe {
         val sig = sigOf(spec, baseUrl)
         if (retry) forget(ctx)
         if (verdictOf(ctx, sig) == "crash") {
-            if (!everOk(ctx)) return Result.failure(UnsupportedException(lastCrashLog(ctx, spec)))
-            Trace.i("spider", "上次判词是崩溃，但本机曾成功加载过，忽略判词再试")
+            if (everOk(ctx)) {
+                Trace.i("spider", "上次判词是崩溃，但本机曾成功加载过，忽略判词再试")
+            } else {
+                val log = lastCrashLog(ctx, spec)
+                if (log.isNotBlank()) return Result.failure(UnsupportedException(log))
+                // 判词是旧版本留下的（那时还不存日志快照），直接返回就永远是「没有日志」。
+                // 重跑一次把死因抓下来——试跑在独立进程里，崩了也伤不到主进程。
+                Trace.i("spider", "命中旧判词但没有日志快照，重跑一次采集死因")
+                forget(ctx)
+            }
         }
         if (verdictOf(ctx, sig) == null) {
             val trialAt = System.currentTimeMillis()
