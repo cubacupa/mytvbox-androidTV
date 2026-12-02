@@ -55,6 +55,17 @@ android {
 
     buildFeatures { viewBinding = true }
 
+    // ARM32 兼容包：只塞一个 armeabi-v7a 的 so 让系统按 32 位起进程，
+    // spider 壳就会走 jar 内的 wexguard_v7.so，避开部分盒子上的 v8 原生崩溃。
+    // 默认构建不带这个 so，手机端（Android 16 只认 64 位）不受影响。
+    sourceSets {
+        getByName("main") {
+            if (System.getenv("MYTVBOX_ARM32") == "1") {
+                jniLibs.srcDirs("src/arm32/jniLibs")
+            }
+        }
+    }
+
     lint {
         checkReleaseBuilds = false
         abortOnError = false

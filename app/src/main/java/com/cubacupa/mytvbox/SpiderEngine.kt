@@ -73,6 +73,25 @@ object SpiderEngine {
 
     private fun jarFile(ctx: Context) = File(ctx.cacheDir, JAR_NAME)
 
+    /**
+     * 只凭「文件存在且非空」判断 jar 可用太松：接口返回 404 网页、半截下载、旧版本残留
+     * 都会被当成 jar 直接喂给 DexClassLoader，ART 解 zip 时就地崩掉，连 Java 异常都没有。
+     * 这里先验 zip 魔数和 classes.dex，坏包当场作废重下。
+     */
+    private fun jarUsable(f: File): Boolean {
+        if (!f.isFile || f.length() < 1024) return false
+        return try {
+            val head = ByteArray(4)
+            java.io.FileInputStream(f).use { headFound ->
+                if (headFound.read(head) != 4) return false
+            }
+            if (head[0] != 0x50.toByte() || head[1] != 0x4b.toByte()) return false
+            java.util.zip.ZipFile(f).use { zip -> zip.getEntry("classes.dex") != null }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     /** spider 字段形如 "https://...jar;md5;实际md5"，取三段 */
     /**
      * 解析 spider 三段式。第一段可能是绝对 URL，也可能是相对配置地址（如 `./jar/fan.txt`），
@@ -130,27 +149,43 @@ object SpiderEngine {
                     return@withContext Result.success(Unit)
                 }
             }
-            mark("检查 jar 缓存")
-            var valid = jar.exists() && jar.length() > 0
-            if (valid && expectMd5 != null) valid = md5(jar) == expectMd5
+            mark("检查 jar 缓存：存在=${jar.exists()} 大小=${if (jar.exists()) jar.length() else 0}")
+            var valid = jarUsable(jar)
+            mark("jar 结构校验：${if (valid) "通过" else "不通过（作废重下）"}")
+            if (valid && expectMd5 != null) {
+                val actual = md5(jar)
+                mark("jar md5：${if (actual == expectMd5) "一致" else "不一致"}")
+                valid = actual == expectMd5
+            }
             if (!valid) {
-                Log.w(TAG, "jar 不存在或 md5 不符，下载：$url")
+                mark("开始下载 jar：$url")
+                Log.w(TAG, "jar 不存在或校验不过，下载：$url")
                 val req = Request.Builder().url(url).build()
                 client.newCall(req).execute().use { resp ->
+                    mark("下载响应 HTTP ${resp.code}")
                     if (!resp.isSuccessful) return@withContext Result.failure(Exception("下载失败 HTTP ${resp.code}"))
                     val body = resp.body ?: return@withContext Result.failure(Exception("下载返回空"))
                     val tmp = File(ctx.cacheDir, "$JAR_NAME.tmp")
                     body.byteStream().use { input -> tmp.outputStream().use { out -> input.copyTo(out) } }
+                    mark("下载完成 ${tmp.length()} 字节")
+                    // 404 页面 / 跳转页 / 半截包都不能喂给 DexClassLoader，ART 解 zip 时会原生崩
+                    if (!jarUsable(tmp)) {
+                        tmp.delete()
+                        mark("下载内容不是有效 jar")
+                        return@withContext Result.failure(Exception("接口返回的解析库不是有效 jar（可能返回了网页或 404 页面）"))
+                    }
                     if (expectMd5 != null && md5(tmp) != expectMd5) {
                         tmp.delete()
                         return@withContext Result.failure(Exception("jar md5 校验失败，源站可能已更新"))
                     }
                     if (tmp.exists()) tmp.renameTo(jar)
+                    mark("jar 已就位 ${jar.length()} 字节")
                 }
             }
 
-            mark("加载 dex（DexClassLoader）")
+            mark("准备 dex 缓存目录")
             val optimizedDir = File(ctx.cacheDir, "dex_opt").apply { mkdirs() }
+            mark("构造 DexClassLoader")
             val cl = dalvik.system.DexClassLoader(
                 jar.absolutePath,
                 optimizedDir.absolutePath,
