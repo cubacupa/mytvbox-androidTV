@@ -130,6 +130,7 @@ object SpiderEngine {
                     return@withContext Result.success(Unit)
                 }
             }
+            mark("检查 jar 缓存")
             var valid = jar.exists() && jar.length() > 0
             if (valid && expectMd5 != null) valid = md5(jar) == expectMd5
             if (!valid) {
@@ -148,6 +149,7 @@ object SpiderEngine {
                 }
             }
 
+            mark("加载 dex（DexClassLoader）")
             val optimizedDir = File(ctx.cacheDir, "dex_opt").apply { mkdirs() }
             val cl = dalvik.system.DexClassLoader(
                 jar.absolutePath,
@@ -156,10 +158,12 @@ object SpiderEngine {
                 ctx.classLoader,
             )
             loader = cl
+            mark("dex 已加载")
 
             // Init.init(context) — jar 内自包含。
             // 它要给 Guard 站起本地代理（9995 / 9968…），偶尔时序没赶上就连不上：
             // 异常被吞掉之后这批站点整场 0 源，只能重启 App，所以隔一会儿补几次。
+            mark("Init.init")
             var ok = initJar(cl, ctx)
             var wait = 1_200L
             var tryCount = 0
@@ -170,6 +174,7 @@ object SpiderEngine {
                 tryCount++
             }
             initDone = ok
+            mark("Init 完成 ok=$ok")
             if (ok) {
                 loadedSignature = "$url|$expectMd5"
                 loadedJarMd5 = md5(jar)
@@ -183,6 +188,17 @@ object SpiderEngine {
     }
 
     fun isLoaded() = loader != null
+
+    /**
+     * 阶段打点：只在试跑进程里装。原生崩溃拿不到任何堆栈，但「最后走到哪一步」能记下来，
+     * 下次就能知道是死在加载 dex、还是死在 Init.init。
+     */
+    @Volatile
+    var stage: ((String) -> Unit)? = null
+
+    private fun mark(s: String) {
+        runCatching { stage?.invoke(s) }
+    }
 
     /** 调 jar 里的 Init.init，返回是否成功（Guard 系的本地代理靠它起来） */
     private fun initJar(cl: dalvik.system.DexClassLoader, ctx: Context): Boolean = try {

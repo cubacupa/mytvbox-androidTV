@@ -34,6 +34,7 @@ object SpiderProbe {
     const val RESULT_FILE = "spider_probe.result"
     const val PID_FILE = "spider_probe.pid"
     const val CRASH_FILE = "spider_crash.txt"
+    const val STAGE_FILE = "spider_probe.stage"
     const val ARG_SPIDER = "spider"
     const val ARG_BASE = "base"
     const val ARG_CLASS = "sampleClass"
@@ -84,6 +85,42 @@ object SpiderProbe {
             }
         }
         return sb.toString().trim()
+    }
+
+    /**
+     * 系统侧退出记录：原生崩溃会留下 reason=原生崩溃 + 信号号。
+     * 阶段打点说明「死在哪一步」，信号号说明「怎么死的」——
+     * SIGILL(4) 是指令集不兼容，SIGSEGV(11) 是空指针或库被拒载，SIGABRT(6) 是壳自己 abort。
+     */
+    private suspend fun exitInfo(ctx: Context, since: Long): String {
+        if (android.os.Build.VERSION.SDK_INT < 30) return ""
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                delay(400)   // 系统落记录有延迟，问太早会拿到空
+                val am = ctx.getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
+                val want = ctx.packageName + ":spiderprobe"
+                val info = am.getHistoricalProcessExitReasons(ctx.packageName, 0, 20)
+                    .filter { it.processName == want && it.timestamp >= since - 5_000L }
+                    .maxByOrNull { it.timestamp } ?: return@runCatching ""
+                buildString {
+                    append("系统记录：").append(reasonText(info.reason))
+                    if (info.status != 0) append("，信号 ").append(info.status)
+                    val d = info.description
+                    if (!d.isNullOrBlank()) append('\n').append(d.take(120))
+                }
+            }.getOrDefault("")
+        }
+    }
+
+    private fun reasonText(r: Int): String = when (r) {
+        android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "原生崩溃"
+        android.app.ApplicationExitInfo.REASON_CRASH -> "Java 崩溃"
+        android.app.ApplicationExitInfo.REASON_ANR -> "ANR"
+        android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "内存不足被杀"
+        android.app.ApplicationExitInfo.REASON_SIGNALED -> "被信号杀死"
+        android.app.ApplicationExitInfo.REASON_EXIT_SELF -> "自行退出"
+        android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "被停止"
+        else -> "reason=$r"
     }
 
     /** 判词命中时不再试跑，但上次崩的死因还留在文件里，接着显示，别每次启动都变成「没有日志」 */
@@ -169,17 +206,31 @@ object SpiderProbe {
             when (r) {
                 "crash" -> {
                     saveVerdict(ctx, sig, "crash")
-                    // 原生崩溃拿不到 Java 堆栈，但壳自己把过程写进了 files/AiWex/logs，
-                    // 把它最后几行带出来，用户截一张图就能定位死在哪一步
+                    // 原生崩溃拿不到 Java 堆栈，三路取证拼起来：
+                    //  阶段打点 = 死在哪一步；系统退出记录 = 死法（SIGILL/SIGSEGV）；壳日志 = 它自己看到了什么
+                    val stage = runCatching {
+                        File(ctx.filesDir, STAGE_FILE).readText().trim()
+                    }.getOrNull().orEmpty()
                     val log = wexTail(ctx, trialAt)
-                    Trace.i("spider", "试跑进程连续两次原生崩溃，标记本机不支持：$spec\n$log")
+                    val exit = exitInfo(ctx, trialAt)
+                    val detail = buildString {
+                        if (stage.isNotBlank()) append("最后阶段：").append(stage)
+                        if (exit.isNotBlank()) {
+                            if (isNotEmpty()) append('\n')
+                            append(exit)
+                        }
+                        if (log.isNotBlank()) {
+                            if (isNotEmpty()) append('\n')
+                            append(log)
+                        }
+                    }.ifBlank { "（没有任何线索：崩在起进程之前）" }
+                    Trace.i("spider", "试跑进程连续两次原生崩溃，标记本机不支持：$spec\n$detail")
                     runCatching {
                         File(ctx.filesDir, CRASH_FILE).writeText(
-                            "time=${System.currentTimeMillis()}\nspec=$spec\n\n" +
-                                log.ifBlank { "（壳没有留下日志）" },
+                            "time=${System.currentTimeMillis()}\nspec=$spec\n\n$detail",
                         )
                     }
-                    return Result.failure(UnsupportedException(log))
+                    return Result.failure(UnsupportedException(detail))
                 }
                 "ok" -> saveVerdict(ctx, sig, "ok")
                 // 只有「崩了」才拦。超时、Java 层报错都放行：那两种在主进程里本来就有
@@ -271,8 +322,16 @@ class SpiderProbeService : Service() {
                 File(ctx.filesDir, SpiderProbe.PID_FILE)
                     .writeText(android.os.Process.myPid().toString())
             }
-            val r = runCatching { runBlocking { SpiderEngine.load(ctx, spec, base) } }
-                .getOrElse { Result.failure(it) }
+            // 每走到一步就覆盖写一个阶段名：原生崩溃时主进程读它就知道死在哪一步
+            val stageFile = File(ctx.filesDir, SpiderProbe.STAGE_FILE)
+            runCatching { stageFile.delete() }
+            SpiderEngine.stage = { s -> runCatching { stageFile.writeText(s) } }
+            val r = try {
+                runCatching { runBlocking { SpiderEngine.load(ctx, spec, base) } }
+                    .getOrElse { Result.failure(it) }
+            } finally {
+                SpiderEngine.stage = null
+            }
             // 光 Init.init 成功不代表用站点时不崩：顺手把一个真实站点跑一遍首页。
             // 网络失败无所谓（这里只关心原生崩溃），所以异常全吞掉。
             if (r.isSuccess && !sampleClass.isNullOrBlank()) {
