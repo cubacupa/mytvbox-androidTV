@@ -64,6 +64,11 @@ object SpiderEngine {
     private var loader: dalvik.system.DexClassLoader? = null
     @Volatile
     private var initDone = false
+    /** 已成功加载过的 spider 签名 + jar md5，用来跳过重复 Init.init（它要起本地代理） */
+    @Volatile
+    private var loadedSignature: String? = null
+    @Volatile
+    private var loadedJarMd5: String? = null
     private val spiderCache = HashMap<String, Any>()
 
     private fun jarFile(ctx: Context) = File(ctx.cacheDir, JAR_NAME)
@@ -115,6 +120,16 @@ object SpiderEngine {
             ?: return@withContext Result.failure(Exception("spider 地址格式不对"))
         try {
             val jar = jarFile(ctx)
+            // 同一份 jar + 同一个地址已经初始化过就直接返回，不重复起本地代理。
+            // 切回点播页 / 设置页改了别的东西都会整页 reload，Init.init 每次重跑没必要。
+            if (loader != null && initDone) {
+                val sig = "$url|$expectMd5"
+                val actual = if (jar.exists() && jar.length() > 0) md5(jar) else null
+                if (sig == loadedSignature && actual != null && actual == loadedJarMd5) {
+                    Log.i(TAG, "jar 未变，跳过重复 Init.init")
+                    return@withContext Result.success(Unit)
+                }
+            }
             var valid = jar.exists() && jar.length() > 0
             if (valid && expectMd5 != null) valid = md5(jar) == expectMd5
             if (!valid) {
@@ -155,6 +170,10 @@ object SpiderEngine {
                 tryCount++
             }
             initDone = ok
+            if (ok) {
+                loadedSignature = "$url|$expectMd5"
+                loadedJarMd5 = md5(jar)
+            }
             spiderCache.clear()
             Result.success(Unit)
         } catch (e: Throwable) {

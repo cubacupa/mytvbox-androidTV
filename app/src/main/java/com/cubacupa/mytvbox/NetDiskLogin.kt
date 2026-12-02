@@ -25,6 +25,8 @@ object NetDiskLogin {
         Disk("ali", "阿里云盘", "https://www.aliyundrive.com/", listOf("access_token", "refresh_token")),
         // 115 网页登录后种 UID/CID/SEID/KID 四件套，SEID 是会话凭证
         Disk("115", "115 网盘", "https://115.com/", listOf("SEID", "KID")),
+        // 迅雷分享匿名可读，登录只为带账号 Cookie 换会员画质档；sessionid 是会话凭证
+        Disk("xunlei", "迅雷网盘", "https://pan.xunlei.com/", listOf("sessionid")),
     )
 
     private const val PREFS = "netdisk_login"

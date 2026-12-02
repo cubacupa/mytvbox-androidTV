@@ -11,9 +11,11 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
@@ -269,27 +271,39 @@ class MainActivity : AppCompatActivity() {
         }
         val view = layoutInflater.inflate(R.layout.dialog_site_picker, null)
         val container = view.findViewById<LinearLayout>(R.id.sitePickerList)
+        val scroll = view.findViewById<ScrollView>(R.id.sitePickerScroll)
         val dlg = Dialog(this)
         dlg.setContentView(view)
         dlg.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setLayout(
-                WindowManager.LayoutParams.WRAP_CONTENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
             )
             setDimAmount(0f)
         }
+
+        // 贴着站点按钮的下沿展开，右边缘和按钮对齐；原来居中挡住了半屏内容
+        val loc = IntArray(2)
+        siteBtn.getLocationOnScreen(loc)
+        val lp = scroll.layoutParams as FrameLayout.LayoutParams
+        lp.gravity = Gravity.TOP or Gravity.END
+        lp.topMargin = loc[1] + siteBtn.height + dp(8)
+        lp.rightMargin =
+            (resources.displayMetrics.widthPixels - (loc[0] + siteBtn.width)).coerceAtLeast(dp(10))
+        // 固定上限高度，条目多时在里面滚；不然贴顶展开会直接伸出屏幕
+        lp.height = minOf(
+            spiderSites.size * dp(42) + dp(16),
+            dp(440),
+            resources.displayMetrics.heightPixels - lp.topMargin - dp(12),
+        )
+        scroll.layoutParams = lp
 
         val currentKey = currentSite?.key
         var picked: Site? = null
         for (s in spiderSites) {
             val row = layoutInflater.inflate(R.layout.item_site_pick, container, false)
-            row.findViewById<TextView>(R.id.sitePickName).apply {
-                text = s.name
-                if (s.key == currentKey) {
-                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_text))
-                }
-            }
+            row.findViewById<TextView>(R.id.sitePickName).text = s.name
             row.findViewById<TextView>(R.id.sitePickTag).text =
                 if (s.key == currentKey) "✓" else ""
             row.isSelected = s.key == currentKey

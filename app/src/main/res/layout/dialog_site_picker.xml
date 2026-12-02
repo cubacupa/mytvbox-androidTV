@@ -6,9 +6,10 @@
     android:background="#9906070A">
 
     <ScrollView
+        android:id="@+id/sitePickerScroll"
         android:layout_width="300dp"
         android:layout_height="wrap_content"
-        android:layout_gravity="center"
+        android:layout_gravity="top|end"
         android:maxHeight="440dp"
         android:overScrollMode="never"
         android:scrollbars="none">

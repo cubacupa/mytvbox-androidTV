@@ -25,7 +25,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /**
- * 设置页：双栏。左=点播源 + 已保存接口 + 资源站，右=直播源 + Kazumi + 家长锁。
+ * 设置页：双栏。左=点播源 + 已保存接口 + 资源站 + 豆瓣和网盘登录，右=直播源 + Kazumi + 家长锁。
  * 载入成功后把 RESULT_RELOAD 带回主页，由主页重新拉配置与 jar。
  */
 class SettingsActivity : AppCompatActivity() {
@@ -440,7 +440,7 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     /**
-     * 六家网盘的状态只留一行摘要，点「管理」进登录页看详情。
+     * 网盘状态只留一行摘要，点「管理」进登录页看详情。
      * 每家的登录态在登录页里切换，这里不再逐行铺开。
      */
     private fun renderNetLogin() {

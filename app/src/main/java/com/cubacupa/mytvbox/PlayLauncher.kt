@@ -120,11 +120,11 @@ class PlayLauncher(
                 var headers = net.headers + extra
                 var finalUrl = net.url
                 var kind = ""
-                // 网盘分集标记（#tvbox_fi=N / 115 的 #tvbox_fid=<cid>&fn=<文件名>）会被 URL 解析当
-                // fragment 丢掉，这里补回去。fn 是文件名兜底，跟 cid 一起搬，不能只搬 cid。
-                val fiTag = Regex("#tvbox_fid?=[0-9A-Za-z]+(?:&fn=[^&\\s]+)?").find(directUrl)?.value
-                    ?: Regex("#tvbox_fid?=[0-9A-Za-z]+(?:&fn=[^&\\s]+)?").find(page)?.value
-                if (fiTag != null && !finalUrl.contains("#tvbox_fi")) finalUrl += fiTag
+                // 网盘分集标记会被 URL 解析当 fragment 丢掉，这里整段补回去。
+                // 不只是 #tvbox_fi=N：115 带 fid/fn，百度分集还带 tvbox_dir，少一段就播错集。
+                val fiTag = Regex("#tvbox_[^\\s]+").find(directUrl)?.value
+                    ?: Regex("#tvbox_[^\\s]+").find(page)?.value
+                if (fiTag != null && !finalUrl.contains("#tvbox_")) finalUrl += fiTag
                 Trace.i("play", "page=$finalUrl parse=$parse headers=$headers")
 
                 // 网盘分享链：WebView 嗅探抓不到（唤起原生 App / 鉴权 XHR），
@@ -133,7 +133,10 @@ class PlayLauncher(
                 if (isNetDiskShare(finalUrl)) {
                     onStatus("网盘解析中…")
                     Trace.i("play", "NETDISK try $finalUrl")
-                    val r = NetDiskResolver.resolve(finalUrl)
+                    // 阿里会先把文件转存到自己网盘（只有转存后才是全长），进度回报到状态行
+                    val r = NetDiskResolver.resolve(finalUrl) { s ->
+                        activity.runOnUiThread { onStatus(s) }
+                    }
                     if (r != null && r.url.isNotBlank()) {
                         finalUrl = r.url
                         headers = r.headers
@@ -156,6 +159,9 @@ class PlayLauncher(
                 // 已经是网盘 API 给的直链，别再丢进 WebView 嗅探
                 if (apiResolved) {
                     Trace.i("play", "NETDISK 直链直接起播，跳过嗅探")
+                    // 解析成功但仍留了 tip 的只有一种情况：阿里没转存成，拿到的是试看
+                    val note = NetDiskResolver.lastTip
+                    if (note.isNotBlank()) Toast.makeText(activity, note, Toast.LENGTH_LONG).show()
                 } else if (parse != "1" && PlayerEngine.looksDirect(finalUrl)) {
                     // 探测：源站常按 UA 区分，okhttp 的 UA 有时直接吃回错误页
                     val chk = probe(finalUrl, headers)
@@ -355,6 +361,7 @@ class PlayLauncher(
         private val STREAM_KINDS = setOf("HLS", "MP4", "TS")
         private val NET_DISK = Regex(
             "pan\\.baidu\\.com|pan\\.quark\\.cn|drive\\.uc\\.cn|www\\.aliyundrive\\.com|www\\.alipan\\.com" +
+                "|pan\\.xunlei\\.com" +
                 "|(?:^|//)(?:115cdn\\.com|115\\.com)/s/",
             RegexOption.IGNORE_CASE,
         )

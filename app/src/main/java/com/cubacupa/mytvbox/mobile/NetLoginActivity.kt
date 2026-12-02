@@ -13,6 +13,7 @@ import androidx.appcompat.app.AppCompatActivity
 import com.cubacupa.mytvbox.ChipFlowLayout
 import com.cubacupa.mytvbox.DoubanStore
 import com.cubacupa.mytvbox.NetDiskLogin
+import com.cubacupa.mytvbox.NetDiskResolver
 import com.cubacupa.mytvbox.R
 
 /**
@@ -36,8 +37,12 @@ class NetLoginActivity : AppCompatActivity() {
         val ALL_DISKS get() = NetDiskLogin.DISKS + DOUBAN_DISK
 
         /** 统一的登录态判断，设置页与登录页共用 */
-        fun isLogged(ctx: Context, d: NetDiskLogin.Disk): Boolean =
-            if (d.key == DOUBAN_KEY) DoubanStore.hasCookie() else NetDiskLogin.isLoggedIn(ctx, d)
+        fun isLogged(ctx: Context, d: NetDiskLogin.Disk): Boolean = when (d.key) {
+            DOUBAN_KEY -> DoubanStore.hasCookie()
+            // 阿里播放取流要账号令牌，只有 cookie 标记的旧登录态等于播不了，按未登录处理
+            "ali" -> NetDiskLogin.isLoggedIn(ctx, d) && NetDiskResolver.hasAliToken()
+            else -> NetDiskLogin.isLoggedIn(ctx, d)
+        }
 
         /** 清掉一家的登录态：豆瓣走 DoubanStore，其余删 cookie 与标记位 */
         fun clearLogged(ctx: Context, d: NetDiskLogin.Disk) {
@@ -68,7 +73,7 @@ class NetLoginActivity : AppCompatActivity() {
         root.addView(MUi.header(this, "豆瓣和网盘登录", back = { finish() },
             action = "完成" to { flow?.checkNow(); finish() }))
 
-        // 六家一行排不下就换行，手机上别硬挤成一条超出屏幕
+        // 网盘一行排不下就换行，手机上别硬挤成一条超出屏幕
         chipsBox = ChipFlowLayout(this).apply {
             centerRows = true
             setPadding(MUi.dp(this@NetLoginActivity, 14), MUi.dp(this@NetLoginActivity, 8),
@@ -135,7 +140,7 @@ class NetLoginActivity : AppCompatActivity() {
         }
         loggedView.visibility = View.GONE
         clearBtn.visibility = View.GONE
-        val f = NetLoginFlow(this, disk, qrDp = 260, fillHeight = true,
+        val f = NetLoginFlow(this, disk, qrDp = 260, fillHeight = true, headPadDp = 16,
             onLogged = { onLogged() })
         host.addView(f.view, FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH))
         flow = f

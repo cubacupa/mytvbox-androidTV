@@ -31,6 +31,7 @@ import com.cubacupa.mytvbox.TvConfig
 import com.cubacupa.mytvbox.Trace
 import com.cubacupa.mytvbox.realLines
 import com.cubacupa.mytvbox.preferDisks
+import com.cubacupa.mytvbox.PlayLine
 import com.cubacupa.mytvbox.Vod
 import com.cubacupa.mytvbox.VodMark
 import com.cubacupa.mytvbox.VodMarkStore
@@ -429,7 +430,7 @@ class MobileDetailActivity : AppCompatActivity() {
         val pool = if (v.lines.any { it.flag.contains('[') }) v.lines.filter { it.flag.contains('[') } else v.lines
         pool.forEach { line ->
             val i = v.lines.indexOf(line)
-            val chip = MUi.chip(this, line.flag.ifBlank { "线路" }, i == lineIdx) {
+            val chip = MUi.chip(this, lineChipText(line, i), i == lineIdx) {
                 lineIdx = i
                 renderLines(v)
                 renderEps()
@@ -437,6 +438,15 @@ class MobileDetailActivity : AppCompatActivity() {
             }.apply { tag = LINE_CHIP_TAG }
             lineBox.addView(chip)
         }
+    }
+
+    /** 线路 chip 文案：站点给的名字 + 网盘类型，直链线路保持原名 */
+    private fun lineChipText(line: PlayLine, i: Int): String {
+        val name = line.flag.ifBlank { "线路${i + 1}" }
+        val disk = line.urls.asSequence().mapNotNull { NetDiskResolver.diskLabel(it) }.firstOrNull().orEmpty()
+        // 站点常直接把盘名当线路名（「夸克」「百度」），别拼成「夸克 · 夸克」
+        if (disk.isBlank() || name.contains(disk) || disk.startsWith(name) || name.startsWith(disk)) return name
+        return "$name · $disk"
     }
 
     private fun renderEps() {
@@ -496,7 +506,7 @@ class MobileDetailActivity : AppCompatActivity() {
         // 当前线路是网盘分享链、对应网盘还没登录：播放按钮直接变成登录入口
         val need = line?.let {
             NetDiskResolver.needLoginFor(it) { key ->
-                NetDiskLogin.diskOf(key)?.let { d -> NetDiskLogin.isLoggedIn(this, d) } ?: true
+                NetDiskLogin.diskOf(key)?.let { d -> NetLoginActivity.isLogged(this, d) } ?: true
             }
         }
         loginDisk = need

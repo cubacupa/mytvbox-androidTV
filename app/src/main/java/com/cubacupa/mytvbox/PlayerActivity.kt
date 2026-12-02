@@ -99,6 +99,10 @@ class PlayerActivity : AppCompatActivity() {
     private var seekedOnReady = false
     private var completedFired = 0L
     private var lastRepeatSeek = 0L
+    /** 长按快进退：按住期间只认自己的锚点，避免 seekTo 异步导致原地打转 */
+    private var seekHeld = false
+    private var seekAnchorMs = 0L
+    private var seekRepeatDir = 0
     /** 控制条弹出时把按键交给 Media3，遥控器才能选中控制条上的按钮 */
     private var controllerVisible = false
     private val clockHandler = Handler(Looper.getMainLooper())
@@ -370,16 +374,12 @@ class PlayerActivity : AppCompatActivity() {
      */
     private fun checkText(p: ExoPlayer, tracks: Tracks) {
         val groups = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
-        if (groups.isEmpty()) {
-            Trace.i(TAG, "text 这条线路没有字幕轨")
+        val choices = textChoices(groups)
+        if (choices.isEmpty()) {
+            Trace.i(TAG, if (groups.isEmpty()) "text 这条线路没有字幕轨" else "text 只有内嵌 CC（空轨），按无字幕处理")
             return
         }
-        val names = groups.flatMap { gr ->
-            (0 until gr.length).map { i ->
-                val f = gr.getTrackFormat(i)
-                "${f.sampleMimeType}/${f.language ?: "-"}/${f.label ?: "-"}"
-            }
-        }
+        val names = choices.map { "${it.format.sampleMimeType}/${it.format.language ?: "-"}/${it.format.label ?: "-"}" }
         Trace.i(TAG, "text ${names.size} 条：$names")
         restoreTextPreference(p, groups)
         if (textHinted) return
@@ -393,7 +393,10 @@ class PlayerActivity : AppCompatActivity() {
         var pos = 0
         groups.forEach { g ->
             for (i in 0 until g.length) {
-                out += TextChoice(g.mediaTrackGroup, i, g.getTrackFormat(i), pos)
+                val f = g.getTrackFormat(i)
+                // 空的 CC 轨不算字幕，列出来只会是「未命名字幕」且没字
+                if (SubTracks.isInbandCc(f)) continue
+                out += TextChoice(g.mediaTrackGroup, i, f, pos)
                 pos++
             }
         }
@@ -483,12 +486,12 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         val groups = p.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
-        if (groups.isEmpty()) {
+        val all = textChoices(groups)
+        if (all.isEmpty()) {
             showHint("这条线路没有字幕")
             return
         }
 
-        val all = textChoices(groups)
         // 中文排最前、英语其次：几十条里翻找太费劲
         val ordered = all.sortedBy {
             when {
@@ -867,23 +870,39 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun seekBy(deltaMs: Long, quiet: Boolean = false) {
+    /** 按下瞬间：从当前位置跳一大步，并记下长按锚点 */
+    private fun startSeek(deltaMs: Long) {
         val p = player ?: return
         if (p.duration == C.TIME_UNSET) return
+        seekHeld = true
+        seekRepeatDir = if (deltaMs > 0) 1 else -1
         val target = (p.currentPosition + deltaMs).coerceIn(0, p.duration)
+        seekAnchorMs = target
+        lastRepeatSeek = SystemClock.uptimeMillis()
         p.seekTo(target)
-        if (!quiet) {
-            val sec = deltaMs / 1000
-            showHint("${if (deltaMs > 0) "快进" else "快退"} $sec 秒 · ${fmtTime(target)}")
-        }
+        showHint("${if (deltaMs > 0) "快进" else "快退"} ${deltaMs / 1000} 秒 · ${fmtTime(target)} / ${fmtTime(p.duration)}")
     }
 
-    /** 长按遥控器时按小步连续走，别每次重复事件都跳 60 秒 */
+    /**
+     * 长按重复：在锚点上累加，绝不读 player.currentPosition。
+     * seekTo 是异步的，重复事件来得比它快时读回的还是旧位置，每次都往同一个点 seek，画面就不动。
+     */
     private fun repeatSeek(deltaMs: Long) {
+        val p = player ?: return
+        if (p.duration == C.TIME_UNSET) return
         val now = SystemClock.uptimeMillis()
-        if (now - lastRepeatSeek < 150) return
+        if (now - lastRepeatSeek < 120) return
         lastRepeatSeek = now
-        seekBy(deltaMs, quiet = true)
+        val target = (seekAnchorMs + deltaMs).coerceIn(0, p.duration)
+        if (target == seekAnchorMs) return
+        seekAnchorMs = target
+        p.seekTo(target)
+        showHint("${if (deltaMs > 0) "快进" else "快退"} · ${fmtTime(target)} / ${fmtTime(p.duration)}")
+    }
+
+    private fun endSeek() {
+        seekHeld = false
+        seekRepeatDir = 0
     }
 
     /**
@@ -913,18 +932,35 @@ class PlayerActivity : AppCompatActivity() {
             if (event.action == KeyEvent.ACTION_DOWN) showTextMenu()
             return true
         }
-        if (controllerVisible) return super.dispatchKeyEvent(event)
+        // 控制条弹出时整条交给 Media3：方向键在按钮之间移焦点、OK 选中。
+        // 必须拦在「快退快进 / 上下切集 / OK 播放暂停」之前，否则焦点永远走不到右下角的齿轮
+        if (controllerVisible) {
+            if (event.action == KeyEvent.ACTION_UP) endSeek()
+            return super.dispatchKeyEvent(event)
+        }
+        val seekDelta = when (code) {
+            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> -60_000L
+            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> 60_000L
+            else -> 0L
+        }
+        if (seekDelta != 0L) {
+            // 抬键自己吃掉：交给 PlayerView 会弹出控制条，后续重复键就全被 Media3 接走，长按等于失效
+            if (event.action == KeyEvent.ACTION_UP) {
+                if (seekHeld) {
+                    endSeek()
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
+            }
+            if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
+            val dir = if (seekDelta > 0) 1 else -1
+            val step = if (dir > 0) 10_000L else -10_000L
+            if (seekHeld && seekRepeatDir == dir) repeatSeek(step) else startSeek(seekDelta)
+            return true
+        }
 
         if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
         when (code) {
-            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                if (event.repeatCount > 0) repeatSeek(-10_000) else seekBy(-60_000)
-                return true
-            }
-            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                if (event.repeatCount > 0) repeatSeek(10_000) else seekBy(60_000)
-                return true
-            }
             KeyEvent.KEYCODE_DPAD_UP -> { startEp(epIdx - 1); return true }
             KeyEvent.KEYCODE_DPAD_DOWN -> { startEp(epIdx + 1); return true }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
@@ -946,6 +982,7 @@ class PlayerActivity : AppCompatActivity() {
 
     private fun releasePlayer() {
         gen++
+        endSeek()
         resolveJob?.cancel()
         resolveJob = null
         titleView.removeCallbacks(hideTitle)

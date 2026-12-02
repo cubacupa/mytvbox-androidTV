@@ -16,6 +16,7 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.cubacupa.mytvbox.AliQrLogin
+import com.cubacupa.mytvbox.AliToken
 import com.cubacupa.mytvbox.BaiduQr
 import com.cubacupa.mytvbox.CloudQrLogin
 import com.cubacupa.mytvbox.DoubanQrLogin
@@ -24,6 +25,8 @@ import com.cubacupa.mytvbox.LoginHoldService
 import com.cubacupa.mytvbox.NetDiskLogin
 import com.cubacupa.mytvbox.P115QrPage
 import com.cubacupa.mytvbox.R
+import com.cubacupa.mytvbox.XlQrPage
+import com.cubacupa.mytvbox.XlToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -48,6 +51,8 @@ class NetLoginFlow(
     private val stageDp: Int = 0,
     private val fillHeight: Boolean = false,
     private val layerColorId: Int = R.color.m_bg,
+    /** 状态行左右留白：整页宿主没有卡片内边距，贴边会像被裁掉 */
+    private val headPadDp: Int = 0,
     private val onLogged: (NetDiskLogin.Disk) -> Unit,
 ) {
 
@@ -59,7 +64,6 @@ class NetLoginFlow(
     private val qrRefresh: TextView
     private val qrLayer: LinearLayout
     private var job: Job? = null
-    private var pendingAliToken: String? = null
     private var qrGen = 0
     private var paused = false
 
@@ -68,6 +72,7 @@ class NetLoginFlow(
     init {
         status = MUi.text(act, "", 12f, R.color.m_text_3).apply {
             layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply { bottomMargin = dp(8) }
+            if (headPadDp > 0) setPadding(dp(headPadDp), 0, dp(headPadDp), 0)
         }
 
         web = WebView(act).apply {
@@ -79,18 +84,6 @@ class NetLoginFlow(
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(v: WebView?, url: String?) {
                     super.onPageFinished(v, url)
-                    // 阿里：token 写进 aliyundrive.com 域的 localStorage
-                    pendingAliToken?.let { token ->
-                        pendingAliToken = null
-                        val js = "(function(){try{" +
-                            "localStorage.setItem('token', " + JSONObject.quote(token) + ");" +
-                            "}catch(e){}})()"
-                        v?.evaluateJavascript(js) {
-                            NetDiskLogin.markLoggedIn(act, disk)
-                            notifyLogged()
-                        }
-                        return
-                    }
                     // 115 页面把码画在 DOM 里，页面一加载完就抠出来画到原生 ImageView
                     if (disk.key == "115") grab115()
                     checkLogin(silent = true)
@@ -206,6 +199,18 @@ class NetLoginFlow(
                 showQr()
                 startAliQr()
             }
+            // 迅雷：官网页面自己出码 / 出表单，由 XlQrPage 按页面形态自己找入口
+            "xunlei" -> {
+                showWeb()
+                status.text = "迅雷网盘：扫码或按页面提示登录"
+                web.loadUrl(XlQrPage.LOGIN)
+                XlQrPage.focus(web)
+                pollWebLogin()
+                // 登录成功后网页会把 access_token 写进 localStorage，取回来存下
+                for (ms in longArrayOf(8000, 14000, 22000, 35000)) {
+                    web.postDelayed({ XlToken.grab(web) }, ms)
+                }
+            }
             // 115：WebView 在底下跑官网自己的登录轮询，码抠出来放大画在原生视图上
             "115" -> {
                 showWeb()
@@ -310,15 +315,22 @@ class NetLoginFlow(
                 status.text = "扫码超时，请刷新"
                 return@launch
             }
-            if (token.startsWith("二维码") || token.startsWith("登录失败")) {
+            if (!token.trimStart().startsWith("{")) {
                 qrHint.text = token
                 status.text = token
                 return@launch
             }
-            // 借 WebView 在 aliyundrive.com 域写 localStorage["token"]
-            pendingAliToken = token
-            web.visibility = View.GONE
-            web.loadUrl("https://www.aliyundrive.com/sign/in")
+            // 播放取流走 HTTP + Bearer，凭据存本地就够，不再借网页写 localStorage。
+            // 只给 refresh_token 的那种要联网换 access_token，必须离开主线程
+            val ok = withContext(Dispatchers.IO) { AliToken.saveJson(token) }
+            if (!ok) {
+                NetDiskLogin.clear(act, disk)
+                qrHint.text = "登录失败，请点「刷新二维码」重试"
+                status.text = "阿里云盘：没取到登录凭据，请重新扫码"
+                return@launch
+            }
+            NetDiskLogin.markLoggedIn(act, disk)
+            notifyLogged()
         }
     }
 
@@ -348,6 +360,22 @@ class NetLoginFlow(
             } else {
                 qrHint.text = err
                 status.text = err
+            }
+        }
+    }
+
+    /** 迅雷官网登录：SPA 登完不一定跳转，只能盯 cookie */
+    private fun pollWebLogin() {
+        job?.cancel()
+        job = act.lifecycleScope.launch {
+            repeat(180) {
+                delay(2000)
+                if (!isActive) return@launch
+                checkLogin(silent = true)
+                if (NetLoginActivity.isLogged(act, disk)) {
+                    if (disk.key == "xunlei") XlToken.grab(web)
+                    return@launch
+                }
             }
         }
     }
@@ -388,7 +416,10 @@ class NetLoginFlow(
                 ticks++
                 if (!isActive) return@launch
                 checkLogin(silent = true)
-                if (NetLoginActivity.isLogged(act, disk)) return@launch
+                if (NetLoginActivity.isLogged(act, disk)) {
+                    if (disk.key == "xunlei") XlToken.grab(web)
+                    return@launch
+                }
                 if (shownAt == 0 && qrImage.drawable != null) shownAt = ticks
                 if (paused) continue
                 // 前台盯着超过 4 分钟还没扫，才换一张；最多换两次

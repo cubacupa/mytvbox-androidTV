@@ -2,6 +2,7 @@ package com.cubacupa.mytvbox
 
 import android.content.Context
 import android.content.Intent
+import com.cubacupa.mytvbox.mobile.NetLoginActivity
 import android.graphics.Rect
 import android.os.Bundle
 import android.view.LayoutInflater
@@ -493,16 +494,13 @@ class DetailActivity : AppCompatActivity() {
 
     private fun renderLines(v: Vod) {
         lineRow.removeAllViews()
-        if (v.lines.size <= 1) {
-            lineRow.visibility = View.GONE
-            lineLabel.visibility = View.GONE
-            return
-        }
+        // 只有一条也照常显示：网盘线路要让人看见「这条是阿里云盘/夸克」，
+        // 全藏起来会出现「详情页只有播放按钮、不知道源在哪」的情况
         lineRow.visibility = View.VISIBLE
         lineLabel.visibility = View.VISIBLE
         v.lines.forEachIndexed { i, line ->
             val tv = TextView(this).apply {
-                text = line.flag.ifBlank { "线路${i + 1}" }
+                text = lineChipText(line, i)
                 tag = LINE_CHIP_TAG
                 textSize = 12f
                 gravity = android.view.Gravity.CENTER
@@ -527,6 +525,15 @@ class DetailActivity : AppCompatActivity() {
             }
             lineRow.addView(tv)
         }
+    }
+
+    /** 线路 chip 文案：站点给的名字 + 网盘类型，直链线路保持原名 */
+    private fun lineChipText(line: PlayLine, i: Int): String {
+        val name = line.flag.ifBlank { "线路${i + 1}" }
+        val disk = line.urls.asSequence().mapNotNull { NetDiskResolver.diskLabel(it) }.firstOrNull().orEmpty()
+        // 站点常直接把盘名当线路名（「夸克」「百度」），别拼成「夸克 · 夸克」
+        if (disk.isBlank() || name.contains(disk) || disk.startsWith(name) || name.startsWith(disk)) return name
+        return "$name · $disk"
     }
 
     /** 按集名跨线路合并，忽略线路名；老记录从 history 的 remarks 兜底 */
@@ -563,7 +570,7 @@ class DetailActivity : AppCompatActivity() {
         // 直接把它换成登录入口，一眼能看出该做什么。
         val need = (full ?: vod)?.lines?.getOrNull(lineIdx)?.let { line ->
             NetDiskResolver.needLoginFor(line) { key ->
-                NetDiskLogin.diskOf(key)?.let { NetDiskLogin.isLoggedIn(this, it) } ?: true
+                NetDiskLogin.diskOf(key)?.let { NetLoginActivity.isLogged(this, it) } ?: true
             }
         }
         loginDisk = need

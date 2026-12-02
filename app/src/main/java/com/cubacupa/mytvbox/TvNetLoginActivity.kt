@@ -61,7 +61,20 @@ class TvNetLoginActivity : AppCompatActivity() {
     private lateinit var qrView: LinearLayout
     private lateinit var loggedView: LinearLayout
     private var qrJob: Job? = null
-    private var pendingAliToken: String? = null
+
+    /**
+     * 关闭与返回一律回设置页：从详情页进来的也一样，不让 WebView 的回退历史截胡。
+     * 不能只 finish()——设置页在堆栈里被回收时，finish 会直接落回首页点播。
+     */
+    private fun closeToSettings() {
+        startActivity(Intent(this, SettingsActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        })
+        finish()
+        overridePendingTransition(0, 0)
+    }
+
+    override fun onBackPressed() = closeToSettings()
 
     private fun isLogged(d: NetDiskLogin.Disk) = NetLoginActivity.isLogged(this, d)
     private fun markLogged(d: NetDiskLogin.Disk) {
@@ -77,6 +90,14 @@ class TvNetLoginActivity : AppCompatActivity() {
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 这台盒子的 autofill 服务是 null：WebView 切可见性 / 页面退出时
+        // notifyViewVisibilityChanged 会直接 NPE 崩掉。本页没有原生输入框，整页关掉 autofill。
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            runCatching {
+                getSystemService(android.view.autofill.AutofillManager::class.java)
+                    ?.disableAutofillServices()
+            }
+        }
         val key = intent.getStringExtra(KEY).orEmpty()
         disk = NetLoginActivity.ALL_DISKS.firstOrNull { it.key == key }
             ?: NetLoginActivity.ALL_DISKS.first()
@@ -86,7 +107,7 @@ class TvNetLoginActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setBackgroundColor(ContextCompat.getColor(this@TvNetLoginActivity, R.color.bg_root))
         }
-        // 顶部：标题居中，右上角可聚焦的关闭按钮
+        // 顶部：标题居中，关闭按钮固定在左边（沿用其它二级页的惯例）
         val header = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
@@ -100,10 +121,10 @@ class TvNetLoginActivity : AppCompatActivity() {
             layoutParams = FrameLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT)
         })
         header.addView(TextView(this).apply {
-            text = "清除登录"
+            text = "✕ 关闭"
             textSize = 14f
             gravity = Gravity.CENTER
-            setTextColor(ContextCompat.getColor(this@TvNetLoginActivity, R.color.bad_text))
+            setTextColor(ContextCompat.getColor(this@TvNetLoginActivity, R.color.text_body))
             background = ContextCompat.getDrawable(this@TvNetLoginActivity, R.drawable.btn_ghost_bg)
             setPadding(dp(14), dp(6), dp(14), dp(6))
             layoutParams = FrameLayout.LayoutParams(
@@ -113,30 +134,7 @@ class TvNetLoginActivity : AppCompatActivity() {
             }
             isClickable = true
             isFocusable = true
-            setOnClickListener {
-                clearLogged(disk)
-                web.clearCache(true)
-                Toast.makeText(this@TvNetLoginActivity, "已清除 ${disk.name} 登录", Toast.LENGTH_SHORT).show()
-                qrJob?.cancel()
-                renderChips()
-                loadDisk()
-            }
-        })
-        header.addView(TextView(this).apply {
-            text = "✕ 关闭"
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setTextColor(ContextCompat.getColor(this@TvNetLoginActivity, R.color.text_body))
-            background = ContextCompat.getDrawable(this@TvNetLoginActivity, R.drawable.btn_ghost_bg)
-            setPadding(dp(14), dp(6), dp(14), dp(6))
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                gravity = Gravity.END or Gravity.CENTER_VERTICAL
-                marginEnd = dp(24)
-            }
-            isClickable = true
-            isFocusable = true
-            setOnClickListener { finish() }
+            setOnClickListener { closeToSettings() }
         })
         root.addView(header)
         root.addView(TextView(this).apply {
@@ -148,7 +146,7 @@ class TvNetLoginActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(MATCH, ViewGroup.LayoutParams.WRAP_CONTENT)
         })
 
-        // 六家 chip：一行排不下就换行，别硬挤成一条超出屏幕
+        // 网盘 chip：一行排不下就换行，别硬挤成一条超出屏幕
         chipsBox = ChipFlowLayout(this).apply {
             centerRows = true
             setPadding(dp(28), 0, dp(28), dp(10))
@@ -175,26 +173,16 @@ class TvNetLoginActivity : AppCompatActivity() {
             layoutParams = FrameLayout.LayoutParams(MATCH, MATCH)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
+            // 这台盒子的 autofill 服务是坏的：WebView 切可见性时会在
+            // notifyViewVisibilityChanged 里 NPE（IAutoFillManager 为 null），直接退出 autofill
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            }
             settings.userAgentString =
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
             webViewClient = object : WebViewClient() {
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    pendingAliToken?.let { token ->
-                        pendingAliToken = null
-                        val js = "(function(){try{" +
-                            "localStorage.setItem('token', " + JSONObject.quote(token) + ");" +
-                            "}catch(e){}})()"
-                        view?.evaluateJavascript(js) {
-                            NetDiskLogin.markLoggedIn(this@TvNetLoginActivity, disk)
-                            runOnUiThread {
-                                Toast.makeText(this@TvNetLoginActivity, "阿里云盘已登录", Toast.LENGTH_SHORT).show()
-                                renderChips()
-                                loadDisk()
-                            }
-                        }
-                        return
-                    }
                     // 115 页面把码画在 DOM 里，页面一加载完就抠出来画到原生 ImageView
                     if (disk.key == "115") grab115()
                     checkLogin(silent = true)
@@ -271,6 +259,28 @@ class TvNetLoginActivity : AppCompatActivity() {
             setTextColor(ContextCompat.getColor(this@TvNetLoginActivity, R.color.text_dim))
             setPadding(0, dp(8), 0, 0)
         })
+        loggedView.addView(TextView(this).apply {
+            text = "清除登录"
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(ContextCompat.getColor(this@TvNetLoginActivity, R.color.bad_text))
+            background = ContextCompat.getDrawable(this@TvNetLoginActivity, R.drawable.btn_ghost_bg)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(28)
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                clearLogged(disk)
+                web.clearCache(true)
+                Toast.makeText(this@TvNetLoginActivity, "已清除 ${disk.name} 登录", Toast.LENGTH_SHORT).show()
+                qrJob?.cancel()
+                renderChips()
+                loadDisk()
+            }
+        })
         stage.addView(loggedView)
         root.addView(stage)
 
@@ -332,6 +342,8 @@ class TvNetLoginActivity : AppCompatActivity() {
             status.text = if (disk.key == NetLoginActivity.DOUBAN_KEY)
                 "豆瓣：已登录，海报与评分会用登录态加载"
             else "${disk.name}：已登录，播放时会自动使用"
+            // 已登录时不再加载网页：WebView 里带表单的页面参与 autofill，
+            // 在这台盒子上切可见性会触发系统 NPE。凭据在登录成功那一刻已经取到了。
             return
         }
         loggedView.visibility = View.GONE
@@ -354,6 +366,19 @@ class TvNetLoginActivity : AppCompatActivity() {
                 qrView.visibility = View.VISIBLE
                 qrRefresh.setOnClickListener { loadDisk() }
                 startAliQr()
+            }
+            // 迅雷：官网页面自己出码，自动切到扫码页并把登录框居中
+            "xunlei" -> {
+                web.visibility = View.VISIBLE
+                web.isFocusable = false
+                qrView.visibility = View.GONE
+                status.text = "迅雷网盘：用手机扫码登录"
+                web.loadUrl(XlQrPage.LOGIN)
+                XlQrPage.focus(web)
+                pollWebLogin()
+                // 登录成功后网页会把 access_token 写进 localStorage，取回来存下
+                web.postDelayed({ XlToken.grab(web) }, 8000)
+                web.postDelayed({ XlToken.grab(web) }, 14000)
             }
             // 115：WebView 在底下跑官网自己的登录轮询，码抠出来放大画在原生视图上
             "115" -> {
@@ -429,14 +454,25 @@ class TvNetLoginActivity : AppCompatActivity() {
                 status.text = "扫码超时，请刷新"
                 return@launch
             }
-            if (token.startsWith("二维码") || token.startsWith("登录失败")) {
+            // 只有真拿到 JSON 凭据才算成功，其它都是错误文案（过期/超时/没挖到凭据）
+            if (!token.trimStart().startsWith("{")) {
                 qrHint.text = token
                 status.text = token
                 return@launch
             }
-            pendingAliToken = token
-            web.visibility = View.GONE
-            web.loadUrl("https://www.aliyundrive.com/sign/in")
+            // 播放取流走 HTTP + Bearer，凭据存本地就够，不必再借网页写 localStorage。
+            // 只给 refresh_token 的那种要联网换 access_token，必须离开主线程
+            val ok = withContext(Dispatchers.IO) { AliToken.saveJson(token) }
+            if (!ok) {
+                NetDiskLogin.clear(this@TvNetLoginActivity, disk)
+                qrHint.text = "登录失败，请点「刷新二维码」重试"
+                status.text = "阿里云盘：没取到登录凭据，请重新扫码"
+                return@launch
+            }
+            NetDiskLogin.markLoggedIn(this@TvNetLoginActivity, disk)
+            Toast.makeText(this@TvNetLoginActivity, "阿里云盘已登录", Toast.LENGTH_SHORT).show()
+            renderChips()
+            loadDisk()
         }
     }
 
@@ -533,6 +569,23 @@ class TvNetLoginActivity : AppCompatActivity() {
             qrImage.setImageBitmap(bmp)
             qrHint.text = "请用 115 生活 App 扫码，登录后自动完成"
             status.text = "115 网盘：等待扫码"
+        }
+    }
+
+    /** 迅雷官网登录：SPA 登完不一定跳转，只能盯 cookie */
+    private fun pollWebLogin() {
+        qrJob?.cancel()
+        qrJob = lifecycleScope.launch {
+            repeat(180) {
+                delay(2000)
+                if (!isActive) return@launch
+                checkLogin(silent = true)
+                if (isLogged(disk)) {
+                    // 登录成功后网页会把 access_token 写进 localStorage，顺手取回来
+                    if (disk.key == "xunlei") XlToken.grab(web)
+                    return@launch
+                }
+            }
         }
     }
 

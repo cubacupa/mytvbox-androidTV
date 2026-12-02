@@ -2,6 +2,7 @@ package com.cubacupa.mytvbox
 
 import android.content.Context
 import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import java.util.Locale
 
 /**
@@ -54,6 +55,19 @@ object SubTracks {
         "hbs" to "塞尔维亚-克罗地亚语", "hbs-hrv" to "克罗地亚语",
         "hbs-srp" to "塞尔维亚语", "hr" to "克罗地亚语", "sr" to "塞尔维亚语",
     )
+
+    /**
+     * 播放器给 HLS 自动挂出来的「内嵌 CC」轨（CEA-608/708）。
+     *
+     * 这类轨不是文件里真有的字幕，是 TS 流解析时顺手建出来的：源文件没有字幕时，
+     * 列表里也会多出一条没有语言、没有名字的轨（界面显示「未命名字幕」），
+     * 选中后屏幕上一个字也不出。阿里转码流、采集站转码流基本都是这种情况，
+     * 所以统一按「不算字幕」处理，不进列表、不自动套用。
+     */
+    fun isInbandCc(f: Format): Boolean {
+        val m = f.sampleMimeType.orEmpty()
+        return m == MimeTypes.APPLICATION_CEA608 || m == MimeTypes.APPLICATION_CEA708
+    }
 
     /** 语言码转中文名。mkv 大多只写主语言（zh / en），带子标签的能认就认 */
     fun langLabel(raw: String): String {

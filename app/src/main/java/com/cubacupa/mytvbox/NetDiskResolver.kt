@@ -10,7 +10,10 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
@@ -52,6 +55,18 @@ object NetDiskResolver {
     private const val UC_UA =
         "Mozilla/5.0 (Linux; Android 13; PHB110 Build/TP1A.220905.001) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Version/4.0 Chrome/122.0.0.0 Mobile Safari/537.36 UCBrowser/18.7.0.2911"
+    private const val XL_CLIENT_ID = "Xqp0kJBXWhwaTpB6"
+    private const val XL_CLIENT_VERSION = "1.92.89"
+    private const val XL_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/131.0.0.0 Safari/537.36"
+    private const val XL_HOST = "https://api-pan.xunlei.com/drive/v1"
+    private val XL_SALTS = listOf(
+        "q1FLg", "OECaw0higFYs7qCdOWvMEe", "1UQvF/CWht+RATnmBnyakvJFHL1jaAb8MRYvdVHQLZ",
+        "OV+xWBsbnAehPNmDEUnjcVT", "bbuvyCYHdJwBOtJ8Cdeg", "9ROgxnyRfQInpATpkchBTZW",
+        "vXA2EpRk8", "oEd", "QCBQwX/", "P5NlYzyVtGjJUI/dIzi+SOL+mf0Wl17",
+        "7GRbxu7OmpasI841c66J", "PEVQN9w+A4wRbGoX", "CJ3yz0fu1kqhPDOyL438W", "tD75Q",
+    )
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
     private fun json(body: String) = body.toRequestBody("application/json;charset=UTF-8".toMediaType())
@@ -87,6 +102,7 @@ object NetDiskResolver {
         return when {
             u.contains("pan.quark.cn/s/") -> "夸克"
             u.contains("drive.uc.cn/s/") -> "UC"
+            u.contains("pan.xunlei.com/s/") -> "迅雷"
             u.contains("pan.baidu.com/s/") || u.contains("pan.baidu.com/share/init") ||
                 u.contains("pan.baidu.com/wap/init") -> "百度"
             u.contains("aliyundrive.com/s/") || u.contains("alipan.com/s/") -> "阿里云盘"
@@ -100,13 +116,14 @@ object NetDiskResolver {
         "夸克" -> "quark"
         "UC" -> "uc"
         "百度" -> "baidu"
+        "迅雷" -> "xunlei"
         "阿里云盘" -> "ali"
         "115" -> "115"
         else -> null
     }
 
-    /** 哪几家真的能在 App 里播起来；阿里云盘只支持查分享存活，不该拿登录去暗示能播 */
-    private val PLAYABLE_DISKS = setOf("quark", "uc", "baidu", "115")
+    /** 哪几家真的能在 App 里播起来（阿里要登录后交给官方转码 HLS） */
+    private val PLAYABLE_DISKS = setOf("quark", "uc", "baidu", "115", "ali")
 
     /**
      * 这条线路是不是「整条都是网盘分享链、而且对应网盘一个都没登录」。
@@ -124,7 +141,7 @@ object NetDiskResolver {
     }
 
     /** 从分享链提取标识。夸克/UC 是 /s/<pwd_id>，百度是 /s/1<surl> 或 share/init?surl= */
-    private enum class Disk { QUARK, UC, BAIDU, ALI, P115, NONE }
+    private enum class Disk { QUARK, UC, BAIDU, ALI, P115, XUNLEI, NONE }
 
     private fun detect(url: String): Pair<Disk, String> {
         val u = url.replace("http://", "https://")
@@ -137,6 +154,8 @@ object NetDiskResolver {
                 Disk.BAIDU to Regex("pan\\.baidu\\.com/(?:share|wap)/init\\?surl=([^&]+)").find(u)!!.groupValues[1]
             Regex("pan\\.baidu\\.com/s/1([^?]+)").containsMatchIn(u) ->
                 Disk.BAIDU to Regex("pan\\.baidu\\.com/s/1([^?]+)").find(u)!!.groupValues[1]
+            Regex("pan\\.xunlei\\.com/s/([^/?#]+)").containsMatchIn(u) ->
+                Disk.XUNLEI to Regex("pan\\.xunlei\\.com/s/([^/?#]+)").find(u)!!.groupValues[1]
             Regex("(?:alipan|aliyundrive)\\.com/s/([A-Za-z0-9]+)").containsMatchIn(u) ->
                 Disk.ALI to Regex("(?:alipan|aliyundrive)\\.com/s/([A-Za-z0-9]+)").find(u)!!.groupValues[1]
             // 115 分享码是 /s/<8~16 位小写字母数字>，提取码在 ?password=
@@ -146,28 +165,35 @@ object NetDiskResolver {
         }
     }
 
-    /** 入口：分享链 → 直链。失败返回 null（调用方退回嗅探/报错）。 */
-    suspend fun resolve(pageUrl: String): Result? = withContext(Dispatchers.IO) {
-        lastError = ""
-        lastTip = ""
-        val (disk, id) = detect(pageUrl)
-        if (disk == Disk.NONE || id.isBlank()) return@withContext null
-        Trace.i("netdisk", "resolve ${disk.name} id=$id")
-        try {
-            when (disk) {
-                Disk.QUARK -> resolveQuark(id, fileIndex(pageUrl))
-                Disk.UC -> resolveUc(id, fileIndex(pageUrl))
-                Disk.BAIDU -> resolveBaidu(pageUrl)
-                Disk.ALI -> resolveAli(id, pageUrl)
-                Disk.P115 -> resolve115(id, pageUrl)
-                else -> null
+    /**
+     * 入口：分享链 → 直链。失败返回 null（调用方退回嗅探/报错）。
+     *
+     * onProgress 会收到「转存到 myTVBox…」「转存中 40%」这类阶段性文案，
+     * 只有阿里转存会用到；其余网盘不回调。
+     */
+    suspend fun resolve(pageUrl: String, onProgress: (String) -> Unit = {}): Result? =
+        withContext(Dispatchers.IO) {
+            lastError = ""
+            lastTip = ""
+            val (disk, id) = detect(pageUrl)
+            if (disk == Disk.NONE || id.isBlank()) return@withContext null
+            Trace.i("netdisk", "resolve ${disk.name} id=$id")
+            try {
+                when (disk) {
+                    Disk.QUARK -> resolveQuark(id, fileIndex(pageUrl))
+                    Disk.UC -> resolveUc(id, fileIndex(pageUrl))
+                    Disk.BAIDU -> resolveBaidu(pageUrl)
+                    Disk.XUNLEI -> resolveXunlei(pageUrl)
+                    Disk.ALI -> resolveAli(id, pageUrl, onProgress)
+                    Disk.P115 -> resolve115(id, pageUrl)
+                    else -> null
+                }
+            } catch (e: Throwable) {
+                Trace.e("netdisk", "resolve 异常: ${e.message}")
+                if (lastError.isBlank()) lastError = "网盘接口异常"
+                null
             }
-        } catch (e: Throwable) {
-            Trace.e("netdisk", "resolve 异常: ${e.message}")
-            if (lastError.isBlank()) lastError = "网盘接口异常"
-            null
         }
-    }
 
     /**
      * 分享里的视频文件名（按名称排序）。
@@ -184,6 +210,9 @@ object NetDiskResolver {
                 Disk.QUARK -> quarkVideos(id)
                 Disk.UC -> ucVideos(id)
                 Disk.P115 -> p115Videos(id, pageUrl)
+                Disk.BAIDU -> shareTree(pageUrl).flatMap { n -> n.files.map { it.first } }
+                Disk.XUNLEI -> shareTree(pageUrl).flatMap { n -> n.files.map { it.first } }
+                Disk.ALI -> shareTree(pageUrl).flatMap { n -> n.files.map { it.first } }
                 else -> emptyList()
             }
         } catch (e: Throwable) {
@@ -257,50 +286,540 @@ object NetDiskResolver {
         return out
     }
 
-    /**
-     * 阿里云盘：还没有登录态和直链解析，但分享是死是活可以匿名查。
-     * 死了就说「分享已失效」，别让用户对着「网盘解析失败」猜。
-     */
-    private fun resolveAli(shareId: String, pageUrl: String): Result? {
+    // ---------------- 阿里云盘 ----------------
+    private const val ALI_HOST = "https://api.alipan.com"
+    private const val ALI_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) " +
+            "Chrome/131.0.0.0 Safari/537.36"
+    private const val ALI_REF = "https://www.alipan.com/"
+
+    /** 分享的上下文：分享 id、提取码、匿名分享令牌（读目录用） */
+    private class AliCtx(val shareId: String, val pwd: String, val shareToken: String)
+
+    /** 分享令牌 2 小时有效，留 10 分钟余量；同一个分享反复展开别再申请 */
+    private val aliShareTokens = HashMap<String, Pair<String, Long>>()
+
+    private fun aliPost(path: String, body: String, shareToken: String, accessToken: String): String {
+        val b = Request.Builder().url("$ALI_HOST$path")
+            .header("User-Agent", ALI_UA)
+            .header("Referer", ALI_REF)
+            .header("Origin", "https://www.alipan.com")
+            .post(json(body))
+        if (shareToken.isNotBlank()) b.header("x-share-token", shareToken)
+        if (accessToken.isNotBlank()) b.header("Authorization", "Bearer $accessToken")
+        return client.newCall(b.build()).execute().use { it.body?.string().orEmpty() }
+    }
+
+    private fun aliShare(pageUrl: String): AliCtx? {
+        val id = Regex("(?:alipan|aliyundrive)\\.com/s/([A-Za-z0-9]+)").find(pageUrl)
+            ?.groupValues?.get(1) ?: return null
         val pwd = Regex("[?&]pwd=([A-Za-z0-9]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
-        val why = aliDeadReason(shareId, pwd)
-        if (why != null) {
-            lastError = "分享已失效"
-            lastTip = "阿里云盘$why，这条线路看不了"
-            Trace.i("netdisk", "阿里分享失效 $shareId：$why")
+        val tok = aliShareToken(id, pwd) ?: return null
+        return AliCtx(id, pwd, tok)
+    }
+
+    /** 分享令牌：匿名也能申请（只用于读目录和给取流接口带 x-share-token） */
+    private fun aliShareToken(shareId: String, pwd: String): String? {
+        val now = System.currentTimeMillis()
+        aliShareTokens[shareId]?.let { (t, exp) -> if (exp > now) return t }
+        return runCatching {
+            val body = JSONObject().put("share_id", shareId).put("share_pwd", pwd).toString()
+            val o = JSONObject(aliPost("/v2/share_link/get_share_token", body, "", ""))
+            val t = o.optString("share_token")
+            if (t.isBlank()) {
+                Trace.i("netdisk", "阿里分享令牌失败 ${o.optString("code")} ${o.optString("message")}")
+                return@runCatching null
+            }
+            val ttl = o.optLong("expires_in", 7200L) * 1000 - 600_000
+            aliShareTokens[shareId] = t to now + ttl
+            t
+        }.getOrNull()
+    }
+
+    /**
+     * 列一层目录；dirId 空串表示分享根目录。
+     *
+     * 走网页版同一个口子 `adrive/v2/file/list_by_share`：它每条都带 drive_id，
+     * 后面取流要拿这个当参数。v3/file/list 也能列，但不保证给 drive_id。
+     */
+    private fun aliChildren(ctx: AliCtx, dirId: String): List<Entry> {
+        val body = JSONObject()
+            .put("share_id", ctx.shareId)
+            .put("parent_file_id", if (dirId.isBlank()) "root" else dirId)
+            .put("limit", 200)
+            .put("order_by", "name")
+            .put("order_direction", "ASC")
+            .toString()
+        val raw = aliPost("/adrive/v2/file/list_by_share", body, ctx.shareToken, "")
+        val arr = runCatching { JSONObject(raw).optJSONArray("items") }.getOrNull() ?: return emptyList()
+        val out = ArrayList<Entry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val name = o.optString("name")
+            val id = o.optString("file_id")
+            if (name.isBlank() || id.isBlank()) continue
+            out += Entry(name, id, o.optString("type") == "folder", o.optString("drive_id"), o.optLong("size"))
+        }
+        return out
+    }
+
+    /** 有没有可用的阿里账号令牌：阿里播放取流必须要它，光有登录标记播不了 */
+    fun hasAliToken(): Boolean =
+        prefs()?.getString("ali_access_token", "").orEmpty().isNotBlank()
+
+    /**
+     * 扫码只给了 refresh_token 的情况：先落盘再用它换 access_token。
+     * 换到了返回 true，界面据此决定是否算登录成功。
+     */
+    fun saveAliRefresh(refresh: String): Boolean {
+        if (refresh.isBlank()) return false
+        prefs()?.edit()?.putString("ali_refresh_token", refresh)?.apply()
+        return aliRefresh(refresh) != null
+    }
+
+    fun saveAliToken(access: String, refresh: String, expiresAt: Long) {
+        val sec = if (expiresAt > 1_000_000_000_000L) expiresAt / 1000 else expiresAt
+        prefs()?.edit()?.apply {
+            putString("ali_access_token", access)
+            if (refresh.isNotBlank()) putString("ali_refresh_token", refresh)
+            putLong("ali_token_exp", sec)
+        }?.apply()
+    }
+
+    /** 账号令牌：过期就 refresh；都没有返回空串，界面据此提示去登录 */
+    private fun aliUserToken(): String {
+        val p = prefs() ?: return ""
+        val tk = p.getString("ali_access_token", "").orEmpty()
+        val exp = p.getLong("ali_token_exp", 0L)
+        val now = System.currentTimeMillis() / 1000
+        if (tk.isNotBlank() && (exp <= 0L || exp > now + 120)) return tk
+        val rt = p.getString("ali_refresh_token", "").orEmpty()
+        if (rt.isBlank()) return ""
+        return aliRefresh(rt).orEmpty()
+    }
+
+    private fun aliRefresh(refreshToken: String): String? {
+        val body = JSONObject().put("grant_type", "refresh_token")
+            .put("refresh_token", refreshToken).toString()
+        for (host in arrayOf(ALI_HOST, "https://auth.alipan.com", "https://auth.aliyundrive.com")) {
+            val raw = runCatching {
+                val b = Request.Builder().url("$host/v2/account/token")
+                    .header("User-Agent", ALI_UA)
+                    .header("Referer", ALI_REF)
+                    .post(json(body))
+                client.newCall(b.build()).execute().use { it.body?.string().orEmpty() }
+            }.getOrNull().orEmpty()
+            val o = runCatching { JSONObject(raw) }.getOrNull() ?: continue
+            val at = o.optString("access_token")
+            if (at.isBlank()) continue
+            saveAliToken(
+                at,
+                o.optString("refresh_token").ifBlank { refreshToken },
+                System.currentTimeMillis() / 1000 + o.optLong("expires_in", 7200L),
+            )
+            Trace.i("netdisk", "阿里令牌已续期")
+            return at
+        }
+        Trace.i("netdisk", "阿里令牌续期失败")
+        return null
+    }
+
+    /**
+     * 阿里云盘分享播放。
+     *
+     * 阿里的 `get_share_link_download_url` 已下线（410）。能出地址的是网页版在用的
+     * `adrive/v2/file/get_video_preview_play_info`，见 [aliPlay]。登录不是硬前提
+     * （实测匿名也回 u=anonymous 的签名地址），但登录后被风控降档的概率小一些，
+     * 所以有令牌就带上。
+     *
+     * 登录状态下先转存到自己网盘的 myTVBox 再取流：分享文件那个口子只给 2 分钟试看，
+     * 转存成自己的文件后同一个口子回的是全长 list。
+     */
+    private fun resolveAli(shareId: String, pageUrl: String, step: (String) -> Unit): Result? {
+        val ctx = aliShare(pageUrl)
+        if (ctx == null) {
+            lastError = "阿里云盘分享打不开"
+            lastTip = "阿里云盘分享已失效，或需要提取码"
+            Trace.i("netdisk", "阿里分享令牌取不到 $shareId")
+            return null
+        }
+        // 整季分享按封装好的文件 id 取；单文件分享（正片）就把里面唯一的视频挑出来
+        val want = Regex("#tvbox_fid=([0-9A-Za-z]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val file = if (want.isNotBlank()) aliFile(ctx, want) else aliOnlyVideo(ctx)
+        if (file == null) {
+            lastError = "没找到视频文件"
+            lastTip = "这个阿里云盘分享里没有可播的视频"
+            return null
+        }
+        val access = aliUserToken()
+        // 转存失败（空间不够 / 分享禁转存）不影响播放，继续走分享直取
+        if (access.isNotBlank()) {
+            val own = aliCopyToBox(ctx, file, access, step)
+            if (own != null) {
+                step("读取播放地址…")
+                aliPlayOwn(own.first, own.second, access)?.let { return it }
+                Trace.i("netdisk", "阿里转存成功但自己网盘取流失败，回退分享直取")
+            } else {
+                Trace.i("netdisk", "阿里转存跳过：$aliCopyErr")
+            }
+            // 没转存成就只能走试看，播起来要提前说一句，否则两分钟断掉莫名其妙
+            lastTip = "这条线路没转存成，只能试看 2 分钟"
+        }
+        return aliPlay(ctx, file, access)
+    }
+
+    /** 单集定位：分享里按文件 id 反查这一个文件，顺便把它所属的 drive_id 带回来 */
+    private fun aliFile(ctx: AliCtx, fileId: String): Entry? {
+        val body = JSONObject()
+            .put("drive_id", "")
+            .put("share_id", ctx.shareId)
+            .put("file_id", fileId)
+            .put("fields", "*")
+            .toString()
+        val raw = aliPost("/adrive/v2/file/get_by_share", body, ctx.shareToken, "")
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+        val id = o.optString("file_id").ifBlank { fileId }
+        return Entry(
+            o.optString("name"), id, o.optString("type") == "folder",
+            o.optString("drive_id"), o.optLong("size"),
+        )
+    }
+
+    /**
+     * 单文件分享（电影/正片）：返回里面唯一的视频；有多个就返回 null，让界面按集数选。
+     * 先看根目录 —— 分享常是「根下一个视频 + 一个广告目录」，先钻目录会误判成多个。
+     */
+    private fun aliOnlyVideo(ctx: AliCtx): Entry? {
+        val top = aliChildren(ctx, "")
+        val topVids = top.filter { !it.folder && VID_RE.containsMatchIn(it.name) }
+        if (topVids.size == 1) return topVids[0]
+        if (topVids.size > 1) return null
+        val vids = ArrayList<Entry>()
+        fun walk(dir: String, depth: Int) {
+            if (depth > 3 || vids.size > 1) return
+            for (e in aliChildren(ctx, dir)) {
+                if (vids.size > 1) return
+                if (e.folder) walk(e.id, depth + 1)
+                else if (VID_RE.containsMatchIn(e.name)) vids += e
+            }
+        }
+        top.filter { it.folder }.forEach { walk(it.id, 1) }
+        return if (vids.size == 1) vids[0] else null
+    }
+
+    /**
+     * 阿里取流。
+     *
+     * 口子是 `adrive/v2/file/get_video_preview_play_info`，参数决定给什么：
+     * - 不传 `get_preview_url` → task.url 是 `media.m3u8`，**完整 VOD 列表**（实测 637 段、
+     *   时长与文件一致）。这条只对自己网盘里的文件有效，分享文件回空。
+     * - 传 `get_preview_url=true` → task.preview_url 是 `ref_task.m3u8`，**试看 2 分钟**。
+     *
+     * drive_id 必须是文件真实所属盘、template_id 要具体档位（空串只回转码任务不回地址）。
+     * 地址带 OSS 签名约 2 小时，每次起播现取，不缓存。
+     */
+    private fun aliPlay(ctx: AliCtx, file: Entry, access: String): Result? {
+        val did = file.driveId.ifBlank { aliFile(ctx, file.id)?.driveId.orEmpty() }
+        if (did.isNotBlank()) {
+            for (tpl in arrayOf("FHD", "HD", "SD")) {
+                aliTaskUrl(file.id, did, tpl, false, access, ctx.shareId, ctx.shareToken)?.let { (u, h) ->
+                    Trace.i("netdisk", "阿里取流 ${h}p $tpl 完整")
+                    return Result(u, aliHeaders())
+                }
+            }
         } else {
-            lastError = "阿里云盘暂不支持在线播放"
-            lastTip = "阿里云盘分享要在网盘 App 里打开"
-            Trace.i("netdisk", "阿里分享有效但无法解析直链 $shareId")
+            Trace.i("netdisk", "阿里取流缺 drive_id file=${file.id.take(12)}")
+        }
+        // 兜底：老的分享专用口子，个别分享只有它给地址
+        val old = JSONObject()
+            .put("share_id", ctx.shareId)
+            .put("file_id", file.id)
+            .put("category", "live_transcoding")
+            .put("template_id", "")
+            .put("url_expire_sec", 14400)
+            .toString()
+        val raw = aliPost("/v2/file/get_share_link_video_preview_play_info", old, ctx.shareToken, access)
+        runCatching { JSONObject(raw) }.getOrNull()?.let { o ->
+            val info = o.optJSONObject("video_preview_play_info") ?: o
+            info.optString("master_url").takeIf { it.startsWith("http") }?.let {
+                Trace.i("netdisk", "阿里取流 master 兜底 ok")
+                return Result(it, aliHeaders())
+            }
+            val arr = info.optJSONArray("live_transcoding_task_list") ?: JSONArray()
+            for (i in 0 until arr.length()) {
+                val u = arr.optJSONObject(i)?.optString("url").orEmpty()
+                if (u.startsWith("http")) {
+                    Trace.i("netdisk", "阿里取流 兜底 ok")
+                    return Result(u, aliHeaders())
+                }
+            }
+        }
+        // 分享文件取不到完整列表时，宁可先给 2 分钟预览，也别直接报「没有可播地址」
+        if (did.isNotBlank()) {
+            for (tpl in arrayOf("FHD", "HD", "SD")) {
+                aliTaskUrl(file.id, did, tpl, true, access, ctx.shareId, ctx.shareToken)?.let { (u, h) ->
+                    Trace.i("netdisk", "阿里取流 ${h}p $tpl 仅试看 2 分钟")
+                    return Result(u, aliHeaders())
+                }
+            }
+        }
+        if (access.isBlank()) {
+            lastError = "阿里云盘未登录"
+            lastTip = "阿里云盘要登录后才能播，去设置里扫码登录"
+            Trace.i("netdisk", "阿里分享没拿到地址且未登录 ${ctx.shareId}")
+        } else {
+            lastError = "阿里云盘没有可播地址"
+            lastTip = "这条阿里云盘线路暂时没有可播地址"
         }
         return null
     }
 
-    /** 阿里分享失效原因；返回 null 表示分享还能打开（或查不到，别误报） */
-    private fun aliDeadReason(shareId: String, pwd: String): String? {
-        val body = "{\"share_id\":\"$shareId\",\"share_pwd\":\"$pwd\"}"
-        val raw = try {
-            post(
-                "https://api.alipan.com/adrive/v2/share_link/get_share_by_anonymous?share_id=$shareId",
-                body, "", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120",
-                "https://www.alipan.com/",
-            )
-        } catch (e: Throwable) {
-            Trace.e("netdisk", "阿里分享状态查询失败: ${e.message}")
-            return null
-        }
+    /**
+     * 取某一档的地址。preview=true 走试看（2 分钟），false 要完整片源。
+     * 返回 (地址, 高度)，取不到返回 null。
+     */
+    private fun aliTaskUrl(
+        fileId: String,
+        driveId: String,
+        tpl: String,
+        preview: Boolean,
+        access: String,
+        shareId: String = "",
+        shareToken: String = "",
+    ): Pair<String, Int>? {
+        val body = JSONObject()
+            .put("drive_id", driveId)
+            .put("file_id", fileId)
+        // 自己网盘里的文件没有分享，带空 share_id 会被判参数非法
+        if (shareId.isNotBlank()) body.put("share_id", shareId)
+        body.put("template_id", tpl)
+            .put("category", "live_transcoding")
+            .put("url_expire_sec", 14400)
+        if (preview) body.put("get_preview_url", true)
+        val raw = aliPost("/adrive/v2/file/get_video_preview_play_info", body.toString(), shareToken, access)
         val o = runCatching { JSONObject(raw) }.getOrNull() ?: return null
         val code = o.optString("code")
-        Trace.i("netdisk", "阿里分享 $shareId code=$code msg=${o.optString("message")}")
-        return when {
-            code.isBlank() -> null
-            code.contains("Cancelled", true) -> "分享已被分享者取消"
-            code.contains("Expired", true) -> "分享已过期"
-            code.contains("Forbidden", true) -> "分享被屏蔽"
-            code.contains("NotFound", true) -> "分享不存在"
-            else -> "分享打不开（$code）"
+        if (code.isNotBlank()) {
+            Trace.i("netdisk", "阿里取流 $tpl 试看=$preview 失败 $code")
+            return null
         }
+        val arr = o.optJSONObject("video_preview_play_info")
+            ?.optJSONArray("live_transcoding_task_list") ?: return null
+        // 一次请求会把所有档位都列回来，顺序是 SD 在前：直接取第一条就是 540p。
+        // 这里按高度挑最高的那档有地址的。
+        var best: String? = null
+        var bestH = -1
+        for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i) ?: continue
+            val u = if (preview) t.optString("preview_url") else t.optString("url")
+            if (!u.startsWith("http")) continue
+            val h = t.optInt("template_height", 0)
+            if (h > bestH) {
+                bestH = h
+                best = u
+            }
+        }
+        return best?.let { it to bestH }
     }
+
+    /**
+     * 自己网盘里的文件取流：不带 share_id，按档位从高到低试。
+     * 转存过来的文件走这条，能拿到 media.m3u8 全长列表（分享直取只有 2 分钟）。
+     */
+    private fun aliPlayOwn(driveId: String, fileId: String, access: String): Result? {
+        for (tpl in arrayOf("FHD", "HD", "SD")) {
+            aliTaskUrl(fileId, driveId, tpl, false, access)?.let { (u, h) ->
+                Trace.i("netdisk", "阿里取流 自己网盘 ${h}p $tpl 完整")
+                return Result(u, aliHeaders())
+            }
+        }
+        Trace.i("netdisk", "阿里取流 自己网盘没有地址 file=${fileId.take(12)}")
+        return null
+    }
+
+    // ---------------- 阿里转存 ----------------
+
+    /** 转存目录名，和个人网盘里其它东西分开 */
+    private const val ALI_BOX = "myTVBox"
+
+    private var aliDriveId = ""
+    private var aliBoxId = ""
+
+    /** 转存失败的原因，只用于日志和兜底提示 */
+    private var aliCopyErr = ""
+
+    /** 自己网盘的 drive_id，取流和转存都要它 */
+    private fun aliOwnDriveId(access: String): String {
+        if (aliDriveId.isNotBlank()) return aliDriveId
+        val raw = aliPost("/v2/user/get", "{}", "", access)
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: return ""
+        val id = o.optString("default_drive_id").ifBlank { o.optString("resource_drive_id") }
+        if (id.isNotBlank()) aliDriveId = id
+        return id
+    }
+
+    /** 列自己网盘的一层目录（和分享无关，不需要 share token） */
+    private fun aliOwnChildren(driveId: String, parent: String, access: String): List<Entry> {
+        val body = JSONObject()
+            .put("drive_id", driveId)
+            .put("parent_file_id", parent)
+            .put("limit", 200)
+            .put("order_by", "name")
+            .put("order_direction", "ASC")
+            .toString()
+        val raw = aliPost("/adrive/v2/file/list", body, "", access)
+        val arr = runCatching { JSONObject(raw).optJSONArray("items") }.getOrNull() ?: return emptyList()
+        val out = ArrayList<Entry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val name = o.optString("name")
+            val id = o.optString("file_id")
+            if (name.isBlank() || id.isBlank()) continue
+            out += Entry(name, id, o.optString("type") == "folder", driveId, o.optLong("size"))
+        }
+        return out
+    }
+
+    /** myTVBox 目录 id：没有就建一个（重复建会返回同一个，阿里按名字去重） */
+    private fun aliBox(driveId: String, access: String): String {
+        if (aliBoxId.isNotBlank()) return aliBoxId
+        aliOwnChildren(driveId, "root", access)
+            .firstOrNull { it.folder && it.name == ALI_BOX }?.let {
+                aliBoxId = it.id
+                return it.id
+            }
+        val body = JSONObject()
+            .put("drive_id", driveId)
+            .put("parent_file_id", "root")
+            .put("name", ALI_BOX)
+            .put("type", "folder")
+            .put("check_name_mode", "refuse")
+            .toString()
+        val o = runCatching {
+            JSONObject(aliPost("/adrive/v2/file/create", body, "", access))
+        }.getOrNull()
+        val id = o?.optString("file_id").orEmpty()
+        if (id.isNotBlank()) aliBoxId = id
+        return id
+    }
+
+    /**
+     * 把分享里的文件转存到自己网盘的 myTVBox，返回 (drive_id, file_id)。
+     *
+     * 阿里转存多数是秒传：服务端已有同一份数据，`file/copy` 直接回 file_id、耗时几百毫秒，
+     * 不产生异步任务，所以「转存」这一步本身很快。只有服务端没有的文件才会回
+     * `async_task_id`，那时才需要盯进度。
+     */
+    private fun aliCopyToBox(
+        ctx: AliCtx,
+        file: Entry,
+        access: String,
+        step: (String) -> Unit,
+    ): Pair<String, String>? {
+        aliCopyErr = ""
+        val did = aliOwnDriveId(access)
+        if (did.isBlank()) {
+            aliCopyErr = "读不到网盘信息"
+            return null
+        }
+        step("准备转存目录…")
+        val box = aliBox(did, access)
+        if (box.isBlank()) {
+            aliCopyErr = "转存目录建不出来"
+            return null
+        }
+        // 已经存过同样大小的文件就复用，别重复占空间
+        val boxItems = aliOwnChildren(did, box, access)
+        boxItems.firstOrNull { !it.folder && it.name == file.name }?.let {
+            Trace.i("netdisk", "阿里转存复用 myTVBox/${it.name.take(24)}")
+            return did to it.id
+        }
+        if (file.size > 0) {
+            boxItems.firstOrNull { !it.folder && it.size == file.size }?.let {
+                Trace.i("netdisk", "阿里转存复用同尺寸 myTVBox/${it.name.take(24)}")
+                return did to it.id
+            }
+        }
+        // 源文件所属盘：单集定位时可能没带回来，补查一次
+        val srcDrive = file.driveId.ifBlank { aliFile(ctx, file.id)?.driveId.orEmpty() }
+        if (srcDrive.isBlank()) {
+            aliCopyErr = "读不到文件所属盘"
+            return null
+        }
+        step("转存到 myTVBox…")
+        val body = JSONObject()
+            .put("drive_id", srcDrive)
+            .put("file_id", file.id)
+            .put("share_id", ctx.shareId)
+            .put("to_drive_id", did)
+            .put("to_parent_file_id", box)
+            .put("auto_rename", true)
+            .toString()
+        val o = runCatching {
+            JSONObject(aliPost("/adrive/v2/file/copy", body, ctx.shareToken, access))
+        }.getOrNull()
+        if (o == null) {
+            aliCopyErr = "转存接口无响应"
+            return null
+        }
+        val code = o.optString("code")
+        if (code.isNotBlank()) {
+            aliCopyErr = o.optString("message").ifBlank { code }
+            Trace.i("netdisk", "阿里转存失败 $code ${o.optString("message")}")
+            return null
+        }
+        val fid = o.optString("file_id")
+        val task = o.optString("async_task_id")
+        if (task.isNotBlank()) {
+            // 真复制：等它落地，期间把百分比报给界面
+            if (!aliAwaitCopy(task, access, step)) return null
+            if (fid.isNotBlank()) return did to fid
+            val done = aliOwnChildren(did, box, access).firstOrNull { !it.folder && it.size == file.size }
+            if (done == null) {
+                aliCopyErr = "转存后找不到文件"
+                return null
+            }
+            return did to done.id
+        }
+        if (fid.isBlank()) {
+            aliCopyErr = "转存没有返回文件"
+            return null
+        }
+        Trace.i("netdisk", "阿里转存秒传完成 ${file.name.take(24)}")
+        return did to fid
+    }
+
+    /** 盯转存异步任务，最多 3 分钟；进度按 5% 的步长报，别刷屏 */
+    private fun aliAwaitCopy(task: String, access: String, step: (String) -> Unit): Boolean {
+        val deadline = System.currentTimeMillis() + 180_000
+        var shown = -1
+        while (System.currentTimeMillis() < deadline) {
+            val body = JSONObject().put("async_task_id", task).toString()
+            val o = runCatching {
+                JSONObject(aliPost("/v2/async_task/get", body, "", access))
+            }.getOrNull()
+            val st = o?.optString("status").orEmpty()
+            val p = o?.optInt("progress", -1) ?: -1
+            if (p >= 0 && p / 5 != shown) {
+                shown = p / 5
+                step("转存中 $p%")
+            }
+            when (st) {
+                "succeed" -> return true
+                "failed", "cancelled" -> {
+                    aliCopyErr = o?.optString("error_message").orEmpty().ifBlank { "转存中断" }
+                    Trace.i("netdisk", "阿里转存任务失败 $st $aliCopyErr")
+                    return false
+                }
+            }
+            Thread.sleep(1200)
+        }
+        aliCopyErr = "转存超时"
+        return false
+    }
+
+    private fun aliHeaders() = mapOf("User-Agent" to ALI_UA, "Referer" to ALI_REF)
+
 
     // ---------------- 115 ----------------
     private const val P115_UA =
@@ -368,8 +887,18 @@ object NetDiskResolver {
         val disk: String = "",
     )
 
-    /** 目录项：name 显示名，id 定位用（115 cid / 夸克 UC fid），folder 区分目录和文件 */
-    private class Entry(val name: String, val id: String, val folder: Boolean)
+    /**
+     * 目录项：name 显示名，id 定位用（115 cid / 夸克 UC fid），folder 区分目录和文件。
+     * driveId 只有阿里用得上：取流接口要「文件所属盘 + 文件 id」两把钥匙，缺一个不给地址。
+     */
+    private class Entry(
+        val name: String,
+        val id: String,
+        val folder: Boolean,
+        val driveId: String = "",
+        /** 字节数，阿里转存用它判断「这个文件是不是已经存过了」 */
+        val size: Long = 0,
+    )
 
     /**
      * 分享目录树 → 所有「装了整季」的叶子目录，带目录名。
@@ -397,6 +926,26 @@ object NetDiskResolver {
                 Disk.UC -> {
                     val stoken = ucToken(id) ?: return@runCatching emptyList()
                     val lister: (String) -> List<Entry> = { fid -> ucChildren(id, stoken, fid) }
+                    lister
+                }
+                Disk.BAIDU -> {
+                    // 百度列目录必须带 BDUSS，未登录时 wxlist 会直接报 -130
+                    val ck = cookie("pan.baidu.com")
+                    if (!ck.contains("BDUSS")) return@runCatching emptyList()
+                    val surl = baiduSurl(pageUrl) ?: return@runCatching emptyList()
+                    val pwd = baiduPwd(pageUrl)
+                    val lister: (String) -> List<Entry> = { dir -> baiduEntries(surl, pwd, dir, ck) }
+                    lister
+                }
+                Disk.XUNLEI -> {
+                    val ctx = xlShare(pageUrl) ?: return@runCatching emptyList()
+                    val lister: (String) -> List<Entry> = { fid -> xlEntries(ctx, fid) }
+                    lister
+                }
+                Disk.ALI -> {
+                    // 阿里目录匿名可读，和百度/迅雷一样能直接摊成分集
+                    val ctx = aliShare(pageUrl) ?: return@runCatching emptyList()
+                    val lister: (String) -> List<Entry> = { dir -> aliChildren(ctx, dir) }
                     lister
                 }
                 else -> return@runCatching emptyList()
@@ -967,8 +1516,14 @@ object NetDiskResolver {
         val t = JSONObject(post("$quarkHost/share/sharepage/token?pr=ucpro&fr=pc&uc_param_str=",
             "{\"passcode\":\"\",\"pwd_id\":\"$pwdId\"}", ck, QUARK_UA, quarkHome))
         if (t.optInt("status") != 200) {
-            lastError = "分享链接已失效：" + t.optString("message")
-            Trace.i("netdisk", "夸克 stoken 失败: ${t.optString("message")}"); return null
+            val m = t.optString("message")
+            // 服务端原话就是「分享地址已失效」，别再套一层，免得读成两段重复的话
+            lastError = when {
+                m.contains("失效") || m.contains("取消") -> "分享已失效"
+                m.isBlank() -> "分享打不开"
+                else -> "分享打不开：$m"
+            }
+            Trace.i("netdisk", "夸克 stoken 失败: $m"); return null
         }
         var stoken = (t.optJSONObject("data") ?: t).optString("stoken").replace(" ", "+")
         fun detailUrl(pdir: String) =
@@ -1571,17 +2126,303 @@ object NetDiskResolver {
     // ---------------- 百度 ----------------
     //
     // 百度网页分享走 wxlist（微信小程序通道，不需要 BDCLND），返回文件列表 + seckey +
+    // ---------------- 迅雷云盘 ----------------
+    // 分享目录匿名可读，但每次请求要带一个短时效 captcha token；
+    // token 的签名是固定盐 + MD5 链，按网页客户端的字段本地生成，不需要登录。
+
+    private data class XlCtx(
+        val id: String, val pwd: String, val captcha: String,
+        val device: String, val passCodeToken: String,
+    )
+
+    private fun xlDevice(): String {
+        val p = prefs() ?: return "tvbox-android"
+        val old = p.getString("xunlei_device_id", "").orEmpty()
+        if (old.isNotBlank()) return old
+        val fresh = UUID.randomUUID().toString().replace("-", "")
+        p.edit().putString("xunlei_device_id", fresh).apply()
+        return fresh
+    }
+
+    private fun xlMd5(s: String): String {
+        val bytes = MessageDigest.getInstance("MD5").digest(s.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun xlCaptchaToken(device: String): String? {
+        val ts = System.currentTimeMillis().toString()
+        var sign = XL_CLIENT_ID + XL_CLIENT_VERSION + "pan.xunlei.com" + device + ts
+        XL_SALTS.forEach { sign = xlMd5(sign + it) }
+        val meta = JSONObject()
+            .put("username", "").put("phone_number", "").put("email", "")
+            .put("package_name", "pan.xunlei.com").put("client_version", XL_CLIENT_VERSION)
+            .put("captcha_sign", "1.$sign").put("timestamp", ts).put("user_id", "0")
+        val body = JSONObject()
+            .put("client_id", XL_CLIENT_ID).put("action", "get:/drive/v1/share")
+            .put("device_id", device).put("meta", meta).toString()
+        val raw = try {
+            val req = Request.Builder()
+                .url("https://xluser-ssl.xunlei.com/v1/shield/captcha/init")
+                .header("Content-Type", "application/json")
+                .header("User-Agent", XL_UA)
+                .header("X-Client-Id", XL_CLIENT_ID)
+                .header("X-Client-Version", XL_CLIENT_VERSION)
+                .header("X-Device-Id", device)
+                .post(json(body)).build()
+            client.newCall(req).execute().use { it.body?.string().orEmpty() }
+        } catch (e: Throwable) {
+            Trace.i("netdisk", "迅雷 captcha 失败: ${e.message}")
+            return null
+        }
+        val tk = runCatching { JSONObject(raw) }.getOrNull()?.optString("captcha_token")?.ifBlank { null }
+        if (tk == null) Trace.i("netdisk", "迅雷 captcha 无 token -> ${raw.take(120)}")
+        return tk
+    }
+
+    /**
+     * 迅雷网页登录后从 localStorage 抠出来的账号凭据。它的 API 认
+     * `Authorization: Token <access_token>`，光带 Cookie 会被判成未登录。
+     * 过期就用 refresh_token 换一份；换不到就按匿名请求。
+     */
+    private fun xlToken(): String {
+        val p = prefs() ?: return ""
+        val tk = p.getString("xunlei_access_token", "").orEmpty()
+        val exp = p.getLong("xunlei_token_exp", 0L)
+        val now = System.currentTimeMillis() / 1000
+        if (tk.isNotBlank() && (exp <= 0L || exp > now + 60)) return tk
+        val rt = p.getString("xunlei_refresh_token", "").orEmpty()
+        if (rt.isBlank()) return ""
+        return xlRefresh(rt).orEmpty()
+    }
+
+    private fun xlRefresh(refreshToken: String): String? = runCatching {
+        val url = "https://xluser-ssl.xunlei.com/v1/auth/refresh_token" +
+            "?client_id=$XL_CLIENT_ID&refresh_token=${enc(refreshToken)}"
+        val req = Request.Builder().url(url)
+            .header("User-Agent", XL_UA)
+            .header("X-Client-Id", XL_CLIENT_ID)
+            .header("X-Client-Version", XL_CLIENT_VERSION)
+            .get().build()
+        val raw = client.newCall(req).execute().use { it.body?.string().orEmpty() }
+        val o = JSONObject(raw)
+        val at = o.optString("access_token")
+        if (at.isBlank()) {
+            Trace.i("netdisk", "迅雷 token 刷新失败: ${raw.take(120)}")
+            return@runCatching null
+        }
+        saveXunleiToken(
+            at,
+            o.optString("refresh_token").ifBlank { refreshToken },
+            System.currentTimeMillis() / 1000 + o.optLong("expires_in", 3600L),
+        )
+        at
+    }.getOrNull()
+
+    /** expires_at 可能是秒也可能是毫秒，统一按秒存 */
+    fun saveXunleiToken(access: String, refresh: String, expiresAt: Long) {
+        val sec = if (expiresAt > 1_000_000_000_000L) expiresAt / 1000 else expiresAt
+        prefs()?.edit()?.apply {
+            putString("xunlei_access_token", access)
+            if (refresh.isNotBlank()) putString("xunlei_refresh_token", refresh)
+            putLong("xunlei_token_exp", sec)
+        }?.apply()
+    }
+
+    private fun xlApi(
+        path: String,
+        params: Map<String, String>,
+        ctx: XlCtx,
+        auth: Boolean = false,
+    ): JSONObject? {
+        val query = params.entries.joinToString("&") { "${enc(it.key)}=${enc(it.value)}" }
+        val builder = Request.Builder().url("$XL_HOST$path?$query")
+            .header("Accept", "application/json, text/plain, */*")
+            .header("User-Agent", XL_UA)
+            .header("X-Client-Id", XL_CLIENT_ID)
+            .header("X-Client-Version", XL_CLIENT_VERSION)
+            .header("X-Device-Id", ctx.device)
+            .header("X-Captcha-Token", ctx.captcha)
+            .header("Referer", "https://pan.xunlei.com/")
+        // 登录过就带上账号 Cookie：匿名也能读分享，但会员画质档要认登录态
+        val ck = cookie("pan.xunlei.com")
+        if (ck.isNotBlank()) builder.header("Cookie", ck)
+        // 分享目录接口不接受账号凭据（带上去反而 permission_denied），只有取文件信息时才用。
+        // 前缀必须是 Bearer：写成 Token 会被拒成 permission_denied。
+        val tk = if (auth) xlToken() else ""
+        if (tk.isNotBlank()) builder.header("Authorization", "Bearer $tk")
+        val req = builder.get().build()
+        val raw = try {
+            client.newCall(req).execute().use { it.body?.string().orEmpty() }
+        } catch (e: Throwable) {
+            Trace.i("netdisk", "迅雷接口失败 $path: ${e.message}")
+            return null
+        }
+        val o = runCatching { JSONObject(raw) }.getOrNull() ?: run {
+            Trace.i("netdisk", "迅雷接口非 JSON $path -> ${raw.take(120)}")
+            return null
+        }
+        if (o.opt("data") == null && o.optString("error").isNotBlank()) {
+            Trace.i("netdisk", "迅雷接口报错 $path -> ${raw.take(160)} (token=${tk.isNotBlank()})")
+        }
+        // 有的响应把正文包在 data 里，有的直接铺在顶层
+        return if (o.opt("data") is JSONObject) o.optJSONObject("data") else o
+    }
+
+    private fun xlShare(pageUrl: String): XlCtx? {
+        val id = Regex("pan\\.xunlei\\.com/s/([^/?#]+)").find(pageUrl)?.groupValues?.get(1) ?: return null
+        val pwd = Regex("[?&](?:pwd|pass_code)=([^&#]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val device = xlDevice()
+        val captcha = xlCaptchaToken(device) ?: return null
+        val seed = XlCtx(id, pwd, captcha, device, "")
+        val params = mutableMapOf(
+            "share_id" to id, "limit" to "100", "space" to "",
+            "thumbnail_size" to "SIZE_MEDIUM", "scene" to "NORMAL",
+        )
+        if (pwd.isNotBlank()) params["pass_code"] = pwd
+        val root = xlApi("/share", params, seed) ?: return null
+        if (root.optString("share_status") == "ERROR") {
+            lastError = "迅雷分享已失效"
+            return null
+        }
+        return seed.copy(passCodeToken = root.optString("pass_code_token"))
+    }
+
+    private fun xlEntries(ctx: XlCtx, parentId: String): List<Entry> {
+        val params = mutableMapOf(
+            "share_id" to ctx.id, "limit" to "100", "space" to "",
+            "thumbnail_size" to "SIZE_MEDIUM", "scene" to "NORMAL",
+        )
+        val path: String
+        if (parentId.isBlank()) {
+            params["pass_code"] = ctx.pwd
+            if (ctx.passCodeToken.isNotBlank()) params["pass_code_token"] = ctx.passCodeToken
+            path = "/share"
+        } else {
+            params["parent_id"] = parentId
+            params["pass_code_token"] = ctx.passCodeToken
+            path = "/share/detail"
+        }
+        val r = xlApi(path, params, ctx) ?: return emptyList()
+        val arr = r.optJSONArray("files") ?: return emptyList()
+        val out = ArrayList<Entry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val id = o.optString("id").ifBlank { o.optString("file_id") }
+            val name = o.optString("name").ifBlank { o.optString("file_name") }
+            if (id.isBlank() || name.isBlank()) continue
+            val folder = o.optString("kind").contains("folder", true) ||
+                o.optString("file_category").equals("FOLDER", true) || o.optBoolean("is_dir")
+            out += Entry(name, id, folder)
+        }
+        return out
+    }
+
+    /** 迅雷的 file_info 会给出多档画质，取第一档带真实直链的（4K/1080P 常要会员） */
+    private fun resolveXunlei(pageUrl: String): Result? {
+        val ctx = xlShare(pageUrl) ?: return null
+        val rawDir = Regex("#tvbox_dir=([^&\\s]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val dir = if (rawDir.isBlank()) "" else try {
+            URLDecoder.decode(rawDir, "UTF-8")
+        } catch (_: Throwable) { rawDir }
+        var rows = xlEntries(ctx, dir)
+        var parentId = dir
+        if (dir.isBlank()) {
+            // 分享根往往是一两层目录，一路下钻到真正装视频的那层
+            repeat(4) {
+                if (rows.any { !it.folder && VID_RE.containsMatchIn(it.name) }) return@repeat
+                val sub = rows.firstOrNull { it.folder } ?: return@repeat
+                parentId = sub.id
+                rows = xlEntries(ctx, sub.id)
+            }
+        }
+        val videos = rows.filter { !it.folder && VID_RE.containsMatchIn(it.name) }
+        val wantFid = Regex("#tvbox_fid=([0-9A-Za-z]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val wantIdx = fileIndex(pageUrl)
+        val picked = when {
+            wantFid.isNotBlank() -> videos.firstOrNull { it.id == wantFid }
+            wantIdx > 0 -> videos.getOrNull(wantIdx)
+            else -> videos.firstOrNull()
+        } ?: run { lastError = "迅雷分享里没找到视频"; return null }
+
+        val fiParams = mapOf(
+            "share_id" to ctx.id, "file_id" to picked.id, "pass_code" to ctx.pwd,
+            "pass_code_token" to ctx.passCodeToken, "folder_id" to parentId,
+            "space" to "", "scene" to "NORMAL",
+        )
+        val info = xlApi("/share/file_info", fiParams, ctx, auth = true)
+            ?: run { lastError = "迅雷文件信息读取失败"; return null }
+        val file = info.optJSONObject("file_info") ?: info
+        // optString 遇到 JSON null 会返回字符串 "null"，不挡住就会把 null 当 URL 起播
+        fun usableLink(s: String) = s.startsWith("http", true)
+        var url = file.optString("web_content_link").takeIf(::usableLink).orEmpty()
+        if (url.isBlank()) {
+            val medias = file.optJSONArray("medias")
+            var bestHeight = -1
+            if (medias != null) for (i in 0 until medias.length()) {
+                val m = medias.optJSONObject(i) ?: continue
+                // link 在迅雷 API 里是对象 {"url": "..."}，不是裸字符串
+                val lj = m.optJSONObject("link")
+                val link = (lj?.optString("url") ?: m.optString("link"))
+                    .takeIf(::usableLink).orEmpty()
+                if (link.isBlank()) continue
+                val h = m.optJSONObject("video")?.optInt("height", 0) ?: 0
+                if (h > bestHeight) { bestHeight = h; url = link }
+            }
+        }
+        if (url.isBlank()) {
+            lastError = "迅雷这条线路没给可播直链"
+            Trace.i("netdisk", "迅雷 ${picked.name} 没有可用 media link")
+            return null
+        }
+        return Result(url, mapOf("User-Agent" to XL_UA, "Referer" to "https://pan.xunlei.com/"))
+    }
+
     // shareid + uk；转存到 /BaiduTemp 后用 api/filemetas 拿 dlink。
     // dlink 必须带 UA `netdisk;pan.baidu.com` 才给 206（换浏览器 UA 会 403）。
     private val baiduHost = "https://pan.baidu.com"
     private const val BD_UA = "netdisk;pan.baidu.com"
     private const val BD_DIR = "/BaiduTemp"
 
+    private fun baiduSurl(url: String): String? =
+        Regex("surl=([A-Za-z0-9_\\-]+)").find(url)?.groupValues?.get(1)
+            ?: Regex("/s/1([A-Za-z0-9_\\-]+)").find(url)?.groupValues?.get(1)
+
+    private fun baiduPwd(url: String): String =
+        Regex("[?&]pwd=([A-Za-z0-9]{4})").find(url)?.groupValues?.get(1).orEmpty()
+
+    /** 列一层百度分享目录：dir 为空是根，子目录用上一层的 path */
+    private fun baiduWxList(surl: String, pwd: String, dir: String, ck: String): JSONObject? = try {
+        JSONObject(postForm(
+            "$baiduHost/share/wxlist?channel=weixin&version=2.2.2&clienttype=25&web=1",
+            mapOf(
+                "shorturl" to "1$surl", "dir" to dir,
+                "root" to if (dir.isBlank()) "1" else "0",
+                "pwd" to pwd, "page" to "1", "num" to "100", "order" to "time",
+            ), ck, BD_UA, "$baiduHost/disk/home",
+        ))
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun baiduEntries(surl: String, pwd: String, dir: String, ck: String): List<Entry> {
+        val r = baiduWxList(surl, pwd, dir, ck) ?: return emptyList()
+        if (r.optInt("errno") != 0) return emptyList()
+        val arr = r.optJSONObject("data")?.optJSONArray("list") ?: return emptyList()
+        val out = ArrayList<Entry>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val folder = o.optString("isdir") == "1"
+            // 目录用 path 继续下钻，文件用 fs_id 精确定位分集
+            val id = if (folder) o.optString("path") else o.optString("fs_id")
+            if (id.isBlank()) continue
+            out += Entry(o.optString("server_filename"), id, folder)
+        }
+        return out
+    }
+
     private fun resolveBaidu(pageUrl: String): Result? {
-        val surl = Regex("surl=([A-Za-z0-9_\\-]+)").find(pageUrl)?.groupValues?.get(1)
-            ?: Regex("/s/1([A-Za-z0-9_\\-]+)").find(pageUrl)?.groupValues?.get(1)
-            ?: return null
-        val pwd = Regex("[?&]pwd=([A-Za-z0-9]{4})").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val surl = baiduSurl(pageUrl) ?: return null
+        val pwd = baiduPwd(pageUrl)
         val ck = cookie("pan.baidu.com")
         if (!ck.contains("BDUSS")) {
             lastError = "百度未登录"
@@ -1601,18 +2442,7 @@ object NetDiskResolver {
 
         // 1) 分享文件列表
         val wxRef = "$baiduHost/disk/home"
-        fun wxlist(dir: String): JSONObject? = try {
-            JSONObject(postForm(
-                "$baiduHost/share/wxlist?channel=weixin&version=2.2.2&clienttype=25&web=1",
-                mapOf(
-                    "shorturl" to "1$surl", "dir" to dir,
-                    "root" to if (dir.isBlank()) "1" else "0",
-                    "pwd" to pwd, "page" to "1", "num" to "100", "order" to "time",
-                ), ck, BD_UA, wxRef,
-            ))
-        } catch (_: Throwable) { null }
-
-        val wx = wxlist("") ?: run { lastError = "百度接口异常"; return null }
+        val wx = baiduWxList(surl, pwd, "", ck) ?: run { lastError = "百度接口异常"; return null }
         if (wx.optInt("errno") != 0) {
             val msg = wx.optString("show_msg")
             lastError = if (msg.isNotBlank()) "百度：$msg" else "百度分享解析失败"
@@ -1624,23 +2454,45 @@ object NetDiskResolver {
         val seckey = wd.optString("seckey")
         val shareid = wd.optString("shareid")
         val uk = wd.optString("uk")
-        if (list.length() == 1 && list.optJSONObject(0)?.optString("isdir") == "1") {
+        // 分集地址带 tvbox_dir 时直接列那一层；普通分享仍是「根目录一个文件夹就进一层」
+        val rawDir = Regex("#tvbox_dir=([^&\\s]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val dir = if (rawDir.isBlank()) "" else try {
+            URLDecoder.decode(rawDir, "UTF-8")
+        } catch (_: Throwable) { rawDir }
+        if (dir.isNotBlank()) {
+            val w2 = baiduWxList(surl, pwd, dir, ck)
+            if (w2 != null && w2.optInt("errno") == 0) {
+                list = w2.optJSONObject("data")?.optJSONArray("list") ?: list
+            } else {
+                lastError = "百度目录读取失败"
+                Trace.i("netdisk", "百度目录 $dir 读取失败: ${w2?.optInt("errno")}")
+                return null
+            }
+        } else if (list.length() == 1 && list.optJSONObject(0)?.optString("isdir") == "1") {
             val sub = list.optJSONObject(0)?.optString("path").orEmpty()
             Trace.i("netdisk", "百度分享是文件夹，进一层: $sub")
-            val w2 = wxlist(sub)
+            val w2 = baiduWxList(surl, pwd, sub, ck)
             if (w2 != null && w2.optInt("errno") == 0) {
                 list = w2.optJSONObject("data")?.optJSONArray("list") ?: list
             }
         }
-        var fsid = ""; var name = ""
-        for (i in 0 until list.length()) {
-            val it = list.optJSONObject(i) ?: continue
-            if (it.optString("isdir") != "0") continue
+        val videos = (0 until list.length()).mapNotNull { i ->
+            val it = list.optJSONObject(i) ?: return@mapNotNull null
+            if (it.optString("isdir") != "0") return@mapNotNull null
             val n = it.optString("server_filename")
-            if (n.contains(Regex("\\.(mp4|mkv|m3u8|ts|avi|mov|flv)$", RegexOption.IGNORE_CASE))) {
-                fsid = it.optString("fs_id"); name = n; break
-            }
+            if (!n.contains(Regex("\\.(mp4|mkv|m3u8|ts|avi|mov|flv|iso|m2ts|wmv|rmvb|vob|m4v)$", RegexOption.IGNORE_CASE))) return@mapNotNull null
+            it
         }
+        // tvbox_fid 是目录展开时写进 URL 的 fs_id，优先按它精确取；老的分集标记按顺序取
+        val wantFid = Regex("#tvbox_fid=([0-9A-Za-z]+)").find(pageUrl)?.groupValues?.get(1).orEmpty()
+        val wantIdx = fileIndex(pageUrl)
+        val picked = when {
+            wantFid.isNotBlank() -> videos.firstOrNull { it.optString("fs_id") == wantFid }
+            wantIdx > 0 -> videos.getOrNull(wantIdx)
+            else -> videos.firstOrNull()
+        } ?: run { lastError = "百度分享里没找到视频"; return null }
+        val fsid = picked.optString("fs_id")
+        val name = picked.optString("server_filename")
         if (fsid.isBlank()) { lastError = "百度分享里没找到视频"; return null }
 
         // 2) 已有副本直接复用

@@ -190,6 +190,8 @@ class MobileSettingsListActivity : AppCompatActivity() {
     // ---------- 已保存接口 ----------
 
     private fun renderSaved() {
+        // 切源 / 删除后会再画一遍，先清空，否则整份列表会叠加在下面
+        body.removeAllViews()
         note("「点播」设为当前点播源，「直播」设为当前直播源；一个接口里有多个直播站点时，直播页右上角会全部列出来")
         val card = listCard()
         val curCfg = ConfigRepository.getConfigUrl(this)
@@ -263,6 +265,7 @@ class MobileSettingsListActivity : AppCompatActivity() {
     // ---------- 站点列表 ----------
 
     private fun renderSites() {
+        body.removeAllViews()
         note("属于 Default 的可以删除，不属于的点「收录」加进 Default")
         val card = listCard()
         val sites = ConfigRepository.cachedConfig(this)?.sites.orEmpty()
@@ -367,8 +370,13 @@ class MobileSettingsListActivity : AppCompatActivity() {
             return box
         }
         val f = NetLoginFlow(this, d, qrDp = 170,
-            // 百度的码在网页里，得留够高度，不然只看到半张码
-            stageDp = if (d.key == "baidu") 330 else 0,
+            // 码 / 表单在网页里的（百度、迅雷）要留够高度：网页从顶部宣传图开始渲染，
+            // 框太矮就只剩一张大图，登录框根本不在可视区
+            stageDp = when (d.key) {
+                "baidu" -> 330
+                "xunlei" -> 490
+                else -> 0
+            },
             layerColorId = R.color.m_surface_2,
             onLogged = { disk ->
                 Toast.makeText(this, "${disk.name} 已登录", Toast.LENGTH_SHORT).show()
@@ -384,6 +392,7 @@ class MobileSettingsListActivity : AppCompatActivity() {
     // ---------- Kazumi 规则 ----------
 
     private fun renderRules() {
+        body.removeAllViews()
         val card = listCard()
         val input = EditText(this).apply {
             hint = "粘贴规则 JSON 或订阅地址"

@@ -80,6 +80,14 @@ object DoubanStore {
     private val scoreQ = ArrayDeque<ById>()
     /** 待补简介的豆瓣 id（只有详情页会往里塞） */
     private val infoQ = ArrayDeque<ById>()
+    /**
+     * 详情页正看着的这一部，要立刻补简介。
+     *
+     * 普通 infoQ 排在补分队列后面：批量预热时 scoreQ 上千条、每条还要歇 300ms，
+     * 等轮到简介用户早就退出详情页了，而 force 的节流已经记过账、5 分钟内不再重排，
+     * 结果就是简介永远抓不到。所以强推的简介走这条优先队列。
+     */
+    private val hotInfoQ = ArrayDeque<ById>()
     /** 没有 douban_id 但等着补简介的片子：nameKey → "片名\t年份"，按名搜到 id 后转进 infoQ */
     private val wantInfo = java.util.concurrent.ConcurrentHashMap<String, String>()
     /** 待按名搜索的片子，元素是 "片名\t年份\t重试次数" */
@@ -198,13 +206,19 @@ object DoubanStore {
     }
 
     private fun hasPending(): Boolean = synchronized(lock) {
-        scoreQ.isNotEmpty() || infoQ.isNotEmpty() || nameQ.isNotEmpty()
+        scoreQ.isNotEmpty() || infoQ.isNotEmpty() || hotInfoQ.isNotEmpty() || nameQ.isNotEmpty()
     }
 
-    /** 一条通道：优先清补分队列（subject_abstract 便宜），再补简介，最后按名搜。多通道共享队列。 */
+    /** 一条通道：先清详情页强推的简介，再补分，再普通简介，最后按名搜。多通道共享队列。 */
     private suspend fun lane(gapName: Long, gapScore: Long) {
         val gapInfo = if (hasCookie()) 400L else 900L
         while (true) {
+            val hot = synchronized(lock) { hotInfoQ.removeFirstOrNull() }
+            if (hot != null) {
+                runCatching { fetchInfo(hot) }.onFailure { Log.w(TAG, "取简介失败 ${hot.id}: ${it.message}") }
+                delay(gapInfo)
+                continue
+            }
             val byId = synchronized(lock) { scoreQ.removeFirstOrNull() }
             if (byId != null) {
                 runCatching { fetchScore(byId) }.onFailure { Log.w(TAG, "取分失败 ${byId.id}: ${it.message}") }
@@ -261,7 +275,7 @@ object DoubanStore {
                 synchronized(lock) { scoreQ.addFirst(ById(id, v.name.trim(), v.year.trim())) }
             }
             if (needIntro) {
-                synchronized(lock) { infoQ.addFirst(ById(id, v.name.trim(), v.year.trim())) }
+                synchronized(lock) { hotInfoQ.addFirst(ById(id, v.name.trim(), v.year.trim())) }
             }
             kick()
             return
@@ -369,7 +383,7 @@ object DoubanStore {
         // 详情页缺简介在等着：id 一拿到就顺手补一次（movie 找不到会再试 tv）
         if (hit.id.isNotBlank() && wantInfo.remove(nk) != null) {
             Log.i(TAG, "详情页要简介：$name → ${hit.id}")
-            synchronized(lock) { infoQ.addLast(ById(hit.id, name.trim(), year.trim())) }
+            synchronized(lock) { hotInfoQ.addFirst(ById(hit.id, name.trim(), year.trim())) }
             kick()
         }
     }

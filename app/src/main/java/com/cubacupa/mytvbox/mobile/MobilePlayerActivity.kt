@@ -465,7 +465,10 @@ class MobilePlayerActivity : AppCompatActivity() {
         var pos = 0
         groups.forEach { g ->
             for (i in 0 until g.length) {
-                out += TextChoice(g.mediaTrackGroup, i, g.getTrackFormat(i), pos)
+                val f = g.getTrackFormat(i)
+                // 空的 CC 轨不算字幕，列出来只会是「未命名字幕」且没字
+                if (SubTracks.isInbandCc(f)) continue
+                out += TextChoice(g.mediaTrackGroup, i, f, pos)
                 pos++
             }
         }
@@ -522,11 +525,12 @@ class MobilePlayerActivity : AppCompatActivity() {
             return
         }
         val groups = p.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
-        if (groups.isEmpty()) {
+        val all = textChoices(groups)
+        if (all.isEmpty()) {
             showHint("这条线路没有字幕")
             return
         }
-        val ordered = textChoices(groups).sortedBy { SubTracks.order(it.format) }
+        val ordered = all.sortedBy { SubTracks.order(it.format) }
         val counts = ordered.groupingBy { it.name }.eachCount()
         val seq = mutableMapOf<String, Int>()
 

@@ -1,5 +1,6 @@
 package com.cubacupa.mytvbox
 
+import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -28,6 +29,9 @@ object NetDiskEpisodes {
             runCatching { NetDiskResolver.expandShare(url) }.getOrDefault(emptyList())
         }
         if (files.size < 2) return line
+        // 目录里是「正片 + 花絮/样片」时不能摊开：站点本来就只写了一集，
+        // 摊开会把一部电影变成「第1集/第2集/第3集」三条，点哪条放的都是一样的片子
+        if (isLooseMovie(line, files)) return line
         Trace.i("eps", "网盘展开 ${line.flag}：${files.size} 集 ${files.first()}")
         return line.copy(
             urls = files.indices.map { "$url#tvbox_fi=$it" },
@@ -71,13 +75,18 @@ object NetDiskEpisodes {
         val disks = bases.map { NetDiskResolver.diskLabel(it) }
         // 混了非网盘直链，或者本来就是几个网盘的备用源 → 不是「同一份内容的多版本」，不动
         if (disks.any { it == null } || disks.toSet().size > 1) return listOf(line)
+        val label = disks.first() ?: return listOf(line)
 
         if (bases.size == 1) {
             val base = bases[0]
             val nodes = dirCache.getOrPut(base) { NetDiskResolver.shareTree(base) }
-            // 只有一个整季目录：没有版本可选，按老办法摊平
-            if (nodes.size < 2) return listOf(expand(line))
-            return splitNodes(line, base, nodes)
+            // 只有一个整季目录：没有版本可选，按老办法摊平。
+            // 百度例外：它播放时必须按 fs_id 定位文件，光靠 #tvbox_fi 序号会拿错集。
+            if (nodes.size < 2) {
+                return if (needsFileId(label)) splitNodes(line, base, nodes, precise = true)
+                else listOf(expand(line))
+            }
+            return splitNodes(line, base, nodes, precise = needsFileId(label))
         }
 
         // 同一个网盘的多个分享拼在一条线路里：各自读目录，合成一个池子再判版本
@@ -95,16 +104,34 @@ object NetDiskEpisodes {
                     val i = seq++
                     items += VariantSplit.Item(
                         name = f.first,
-                        url = "$base#tvbox_dir=${n.id}&tvbox_fid=${f.second}&tvbox_fi=$i",
+                        url = "$base#tvbox_dir=${dirTag(n.id)}&tvbox_fid=${f.second}&tvbox_fi=$i",
                         tag = tag,
                     )
                 }
             }
         }
         val groups = VariantSplit.split(items, line.flag)
-        if (groups.size < 2) return listOf(line)
+        if (groups.size < 2) {
+            val one = if (needsFileId(label)) linesOf(groups) else emptyList()
+            return one.ifEmpty { listOf(line) }
+        }
         Trace.i("eps", "多分享拆线路 ${line.flag}：${groups.map { it.label to it.items.size }}")
         return linesOf(groups)
+    }
+
+    /** 这几家播放时必须按网盘内的文件 id 定位，光靠「第几条」序号会拿错集 */
+    private fun needsFileId(label: String) =
+        label == "百度" || label == "迅雷" || label == "阿里云盘"
+
+    /**
+     * 站点这一条只写了一集，目录里文件又不多、也没有成系列的集号 —— 就是电影（可能带花絮）。
+     * 这种情况不能摊成多集：用户看到「第1集/第2集/第3集」会以为片源有问题，
+     * 而且三条点下去放的是同一部片。让它保持一集，播放端自己去目录里挑正片。
+     */
+    private fun isLooseMovie(line: PlayLine, names: List<String>): Boolean {
+        if (EpNames.pairs(line).size > 1) return false
+        if (names.size > 4) return false
+        return names.count { EpNames.episodeNo(it) != null } < 2
     }
 
     /** 一个分享里的多个整季目录 → 版本判定 → 并列线路 */
@@ -112,6 +139,7 @@ object NetDiskEpisodes {
         line: PlayLine,
         base: String,
         nodes: List<NetDiskResolver.ShareNode>,
+        precise: Boolean = false,
     ): List<PlayLine> {
         var seq = 0
         val items = nodes.flatMap { n ->
@@ -119,14 +147,20 @@ object NetDiskEpisodes {
                 val i = seq++
                 VariantSplit.Item(
                     name = f.first,
-                    url = "$base#tvbox_dir=${n.id}&tvbox_fid=${f.second}&tvbox_fi=$i",
+                    url = "$base#tvbox_dir=${dirTag(n.id)}&tvbox_fid=${f.second}&tvbox_fi=$i",
                     tag = n.name,
                 )
             }
         }
+        // 单文件分享（电影、只有一集）走不到目录，这里必须原样保留，
+        // 否则线路会被拆成一条空线路，选集直接消失
+        if (items.isEmpty()) return listOf(line)
+        if (isLooseMovie(line, items.map { it.name })) return listOf(line)
         val groups = VariantSplit.split(items, line.flag)
         // 判定是前后分段（CD1/CD2）而不是版本，合并成一条整季
-        if (groups.size < 2) return listOf(expand(line))
+        if (groups.size < 2) {
+            return if (precise) linesOf(groups) else listOf(expand(line))
+        }
         Trace.i("eps", "网盘拆线路 ${line.flag}：${groups.map { it.label to it.items.size }}")
         return linesOf(groups)
     }
@@ -155,6 +189,10 @@ object NetDiskEpisodes {
         }
         return best
     }
+
+    /** 百度目录 path 里有中文和空格，写进 URL fragment 前编码，播放端再解回来 */
+    private fun dirTag(path: String): String =
+        URLEncoder.encode(path, "UTF-8").replace("+", "%20")
 
     /** 文件名 → 集名。S01E07 这类取第 7 集，认不出就按顺序编号 */
     fun epName(file: String, index: Int): String {

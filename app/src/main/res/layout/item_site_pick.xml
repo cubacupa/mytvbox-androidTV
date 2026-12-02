@@ -3,7 +3,6 @@
     android:id="@+id/sitePickRow"
     android:layout_width="match_parent"
     android:layout_height="42dp"
-    android:background="@drawable/row_bg"
     android:clickable="true"
     android:focusable="true"
     android:gravity="center_vertical"
@@ -16,10 +15,11 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
+        android:duplicateParentState="true"
         android:ellipsize="end"
         android:singleLine="true"
         android:text="站点名"
-        android:textColor="@color/text_body"
+        android:textColor="@color/site_pick_text"
         android:textSize="14sp" />
 
     <TextView
@@ -27,7 +27,8 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_marginStart="8dp"
+        android:duplicateParentState="true"
         android:text=""
-        android:textColor="@color/text_faint"
+        android:textColor="@color/site_pick_text"
         android:textSize="11.5sp" />
 </LinearLayout>
