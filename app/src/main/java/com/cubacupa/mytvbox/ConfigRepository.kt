@@ -38,6 +38,51 @@ object ConfigRepository {
     private fun prefs(ctx: Context): SharedPreferences =
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
 
+    /**
+     * 有些接口（如按 UA 分流的导航站）返回的是图片：JPEG 尾部挂一段混淆前缀 + base64(JSON)。
+     * 用二进制读，先试普通文本，再试从图片载荷里解配置。
+     */
+    private fun decodeConfigBody(bytes: ByteArray): String {
+        val text = String(bytes, Charsets.UTF_8)
+        if (text.trimStart().startsWith("{")) return cleanConfigComments(text)
+        val tail = payloadTail(bytes) ?: return text
+        Regex("[A-Za-z0-9+/=_-]{100,}").findAll(tail).forEach { m ->
+            val seg = m.value.replace('-', '+').replace('_', '/')
+            val raw = try {
+                android.util.Base64.decode(seg, android.util.Base64.DEFAULT)
+            } catch (_: Throwable) { return@forEach }
+            val s = String(raw, Charsets.UTF_8)
+            if (s.trimStart().startsWith("{") && s.contains("\"sites\"")) {
+                return cleanConfigComments(s)
+            }
+        }
+        return text
+    }
+
+    /** 图片结束标记之后的字节就是载荷区（JPEG 用 FFD9，PNG 用 IEND+CRC） */
+    private fun payloadTail(bytes: ByteArray): String? {
+        for (i in bytes.size - 2 downTo 0) {
+            if (bytes[i] == 0xFF.toByte() && bytes[i + 1] == 0xD9.toByte()) {
+                return String(bytes, i + 2, bytes.size - i - 2, Charsets.ISO_8859_1)
+            }
+        }
+        val iend = "IEND".toByteArray(Charsets.US_ASCII)
+        for (i in bytes.size - iend.size downTo 0) {
+            if (i + iend.size <= bytes.size &&
+                bytes.copyOfRange(i, i + iend.size).contentEquals(iend)
+            ) {
+                val p = (i + iend.size + 4).coerceAtMost(bytes.size)
+                return String(bytes, p, bytes.size - p, Charsets.ISO_8859_1)
+            }
+        }
+        return null
+    }
+
+    /** 配置里的 // 整行注释（被停用的站点）不是合法 JSON，org.json 不认 */
+    private fun cleanConfigComments(s: String): String =
+        s.lineSequence().filterNot { it.trimStart().startsWith("//") }
+            .joinToString("\n")
+
     fun getConfigUrl(ctx: Context): String = prefs(ctx).getString(KEY_URL, "").orEmpty()
 
     /** 用户给这个接口起的名字，没起就回退域名 */
@@ -148,8 +193,8 @@ object ConfigRepository {
             val req = Request.Builder().url(url).build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) error("接口 HTTP ${resp.code}")
-                val body = resp.body?.string() ?: error("接口返回空")
-                TvConfig.parse(body).lives
+                val bytes = resp.body?.bytes() ?: error("接口返回空")
+                TvConfig.parse(decodeConfigBody(bytes)).lives
             }
         }
     }
@@ -285,7 +330,9 @@ object ConfigRepository {
                     if (!resp.isSuccessful) {
                         return@withContext Result.failure(Exception("接口 HTTP ${resp.code}"))
                     }
-                    resp.body?.string() ?: return@withContext Result.failure(Exception("接口返回空"))
+                    val bytes = resp.body?.bytes()
+                        ?: return@withContext Result.failure(Exception("接口返回空"))
+                    decodeConfigBody(bytes)
                 }
             }
             // 校验是合法 JSON 且含 sites。Default 允许一个站都没有：
