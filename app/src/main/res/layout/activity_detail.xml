@@ -157,15 +157,6 @@
                     android:textColor="@color/text_dim"
                     android:textSize="11sp" />
 
-                <TextView
-                    android:id="@+id/lineLabel"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:text="线路"
-                    android:textColor="@color/text_dim"
-                    android:textSize="11.5sp" />
-
                 <HorizontalScrollView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"

@@ -50,7 +50,6 @@ class DetailActivity : AppCompatActivity() {
     private lateinit var desc: TextView
     private lateinit var tagRow: LinearLayout
     private lateinit var lineRow: LinearLayout
-    private lateinit var lineLabel: TextView
     private lateinit var epTitle: TextView
     private lateinit var epGrid: RecyclerView
     private lateinit var status: TextView
@@ -128,7 +127,6 @@ class DetailActivity : AppCompatActivity() {
 
             override fun onChildViewRemoved(parent: View, child: View) = Unit
         })
-        lineLabel = findViewById(R.id.lineLabel)
         epTitle = findViewById(R.id.epTitle)
         epGrid = findViewById(R.id.epGrid)
         status = findViewById(R.id.status)
@@ -403,6 +401,8 @@ class DetailActivity : AppCompatActivity() {
     }
 
     private fun applyDetail(v: Vod, origin: String) {
+        // 详情接口回来得比网盘展开晚时，别把已经拆好的线路刷回原始两集
+        val v = NetDiskEpisodes.renameCached(NetDiskEpisodes.restored(v))
         val lines = visibleLines(v).preferDisks()
         val shown = if (lines == v.lines) v else v.copy(lines = lines)
         full = shown
@@ -440,6 +440,7 @@ class DetailActivity : AppCompatActivity() {
 
     private fun expandNetDisk(v: Vod) {
         if (expanding || v.lines.isEmpty()) return
+        if (NetDiskEpisodes.hasMemory(v)) return
         val key = "${v.id}|${v.lines.map { it.urls.size }}"
         if (expandedKey == key) return
         expanding = true
@@ -449,6 +450,7 @@ class DetailActivity : AppCompatActivity() {
             expandedKey = key
             if (isFinishing || isDestroyed) return@launch
             if (ex.lines == v.lines) return@launch
+            NetDiskEpisodes.remember(v, ex)
             val cur = full ?: return@launch
             Trace.i("eps", "网盘展开后重画：${ex.lines.map { it.flag to it.urls.size }}")
             val keep = NetDiskEpisodes.bestIndex(ex.lines, lineIdx)
@@ -497,7 +499,6 @@ class DetailActivity : AppCompatActivity() {
         // 只有一条也照常显示：网盘线路要让人看见「这条是阿里云盘/夸克」，
         // 全藏起来会出现「详情页只有播放按钮、不知道源在哪」的情况
         lineRow.visibility = View.VISIBLE
-        lineLabel.visibility = View.VISIBLE
         v.lines.forEachIndexed { i, line ->
             val tv = TextView(this).apply {
                 text = lineChipText(line, i)
@@ -605,14 +606,14 @@ class DetailActivity : AppCompatActivity() {
             }
         }
         epTitle.text = when {
-            !EpNames.isMovie(line) -> if (lastEp.isNotBlank()) {
+            // 真分集才叫「集」；一部电影拆成几个文件时写「文件」，别让人以为是连续剧
+            EpNames.isEpisodeList(names) -> if (lastEp.isNotBlank()) {
                 "选集　共 ${names.size} 集 · 上次看到 $lastEp"
             } else {
                 "选集　共 ${names.size} 集"
             }
-            // 电影只有一条正片，标题写「正片」会和下面那个按钮重复，统一叫「选集」
             names.size == 1 -> "选集"
-            else -> "线路　共 ${names.size} 条备用源"
+            else -> "文件　共 ${names.size} 个"
         }
         epAdapter.notifyDataSetChanged()
     }

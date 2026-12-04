@@ -237,8 +237,27 @@ object EpNames {
     private val VID_LEAD_NUM = Regex("^\\s*(\\d{1,3})\\s*[.\\s_-]")
 
     /**
-     * 集名本身就是网盘文件名时（115/夸克单集封装常见），从 SxxExx 或「第N集」里提出集号，
-     * 提不出就按顺序编号，避免选集栏整列都是长文件名。
+     * 无集号的文件名 → 展示名。同一部电影在网盘里放几个文件（不同画质/正片+花絮）时，
+     * 绝不能编成「第N集」，否则用户以为是连续剧。有画质标记就显示画质，
+     * 否则显示去掉扩展名和大小标记的文件名。
+     */
+    fun fileLabel(raw: String): String {
+        val q = VariantSplit.qualityOf(raw)
+        if (q.isNotBlank()) {
+            val parts = q.split("+").filter { it.isNotBlank() }
+            return if (parts.size <= 2) q else parts.take(2).joinToString("+")
+        }
+        var s = raw.replace(Regex("(?i)\\[[\\d.]+\\s*[GMT]?B\\]"), "")
+            .replace(Regex("【[^】]*】"), "")
+            .replace(Regex("(?i)\\.(mp4|mkv|iso|m2ts|mts|ts|avi|mov|flv|wmv|rmvb|rm|mpg|vob|m4v)$"), "")
+            .trim(' ', '-', '_', '.', '【', '】')
+        if (s.length > 14) s = s.take(14)
+        return s
+    }
+
+    /**
+     * 集名本身就是网盘文件名时（115/夸克单集封装常见），从 SxxExx 或「第N集」里提出集号。
+     * 认不出集号的一律按文件名展示，不再按序编造「第N集」。
      */
     private fun epTitle(raw: String, i: Int): String {
         if (raw.isBlank()) return "第${i + 1}集"
@@ -247,8 +266,12 @@ object EpNames {
         VID_CN_EP.find(raw)?.let { return "第${it.groupValues[1].toInt()}集" }
         if (!VID_EXT.containsMatchIn(raw)) return raw
         VID_LEAD_NUM.find(raw)?.let { return "第${it.groupValues[1].toInt()}集" }
-        return "第${i + 1}集"
+        return fileLabel(raw).ifBlank { "文件${i + 1}" }
     }
+
+    /** 这一串是连续剧分集（按钮都是「第N集」）还是同一部电影的多个文件 */
+    fun isEpisodeList(names: List<String>): Boolean =
+        names.isNotEmpty() && names.all { VID_CN_EP.matches(it) }
 
     /** 同一线路里每条地址分别来自不同网盘 → 它们是同一部片子的备用源，不是分集 */
     private fun altLabels(pairs: List<Pair<String, String>>): List<String>? {

@@ -630,11 +630,13 @@ object SpiderEngine {
         return try {
             val o = JSONObject(json)
             val videos = parseVodArray(o.optJSONArray("list"))
+            // jar 公共构建类 h.m() 在拿不到总数时塞 Int.MAX_VALUE 当占位符，别当真数显示
+            val rawTotal = o.optInt("total", 0)
             CategoryPage(
                 videos = videos,
                 page = o.optInt("page", 1).coerceAtLeast(1),
                 pageCount = o.optInt("pagecount", 1).coerceAtLeast(1),
-                total = o.optInt("total", 0),
+                total = if (rawTotal == Int.MAX_VALUE) 0 else rawTotal,
                 openEnded = videos.isNotEmpty() && !o.has("pagecount") && !o.has("total"),
                 msg = o.optString("msg"),
             )

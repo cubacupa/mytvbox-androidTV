@@ -198,11 +198,6 @@ class MobileDetailActivity : AppCompatActivity() {
         info.addView(status)
         body.addView(info)
 
-        body.addView(MUi.text(this, "线路", 15f, R.color.m_text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply {
-                setMargins(MUi.dp(this@MobileDetailActivity, 16), MUi.dp(this@MobileDetailActivity, 8), 0, MUi.dp(this@MobileDetailActivity, 6))
-            }
-        })
         // 多个线路时 chip 挤在一行会被压缩换行，套横向滚动让每个线路都完整可点
         val lineScroll = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
@@ -289,7 +284,9 @@ class MobileDetailActivity : AppCompatActivity() {
             if (isFinishing) return@launch
             val raw = d ?: v
             // 插件塞的弹幕搜索入口不是片源，线路和集数都按剔完的算
-            val result = raw.copy(lines = raw.lines.realLines().preferDisks())
+            // 详情回来得比网盘展开晚时，别把已经拆好的线路刷回原始两集
+            val result = NetDiskEpisodes.renameCached(
+                NetDiskEpisodes.restored(raw.copy(lines = raw.lines.realLines().preferDisks())))
             // 当前站没线路（豆瓣聚合站的 msearch 占位就返回空）：跟电视端一样全站搜同名资源
             if (result.lines.isEmpty()) {
                 val cfgLocal = cfg
@@ -378,7 +375,8 @@ class MobileDetailActivity : AppCompatActivity() {
             }
             site = hit.site
             vod = hit.vod
-            val result = d.copy(lines = d.lines.realLines().preferDisks())
+            val result = NetDiskEpisodes.renameCached(
+                NetDiskEpisodes.restored(d.copy(lines = d.lines.realLines().preferDisks())))
             full = result
             lineIdx = 0
             VodMarkStore.patchHistory(this@MobileDetailActivity, hit.site.key, hit.vod.id, result.type, result.pic)
@@ -400,6 +398,7 @@ class MobileDetailActivity : AppCompatActivity() {
 
     private fun expandNetDisk(v: Vod) {
         if (expanding || v.lines.isEmpty()) return
+        if (NetDiskEpisodes.hasMemory(v)) return
         val key = "${v.id}|${v.lines.map { it.urls.size }}"
         if (expandedKey == key) return
         expanding = true
@@ -409,6 +408,7 @@ class MobileDetailActivity : AppCompatActivity() {
             expandedKey = key
             if (isFinishing || isDestroyed) return@launch
             if (ex.lines == v.lines) return@launch
+            NetDiskEpisodes.remember(v, ex)
             Trace.i("eps", "网盘展开后重画：${ex.lines.map { it.flag to it.urls.size }}")
             val keep = NetDiskEpisodes.bestIndex(ex.lines, lineIdx)
             full = ex
@@ -456,10 +456,10 @@ class MobileDetailActivity : AppCompatActivity() {
         Trace.i("eps", "flag=${line.flag} urls=${line.urls.size} " +
             "disks=${line.urls.map { NetDiskResolver.diskLabel(it) ?: "-" }} names=$names")
         epTitle.text = when {
-            !EpNames.isMovie(line) -> "选集 · 共 ${names.size} 集"
-            // 电影只有一条正片，标题写「正片」会和下面那个按钮重复，统一叫「选集」
+            // 真分集才叫「集」；一部电影拆成几个文件时写「文件」，别让人以为是连续剧
+            EpNames.isEpisodeList(names) -> "选集 · 共 ${names.size} 集"
             names.size == 1 -> "选集"
-            else -> "线路 · 共 ${names.size} 条备用源"
+            else -> "文件 · 共 ${names.size} 个"
         }
         epBox.removeAllViews()
         if (names.isEmpty()) {
