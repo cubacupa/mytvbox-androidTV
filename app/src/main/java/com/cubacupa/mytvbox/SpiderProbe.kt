@@ -385,7 +385,11 @@ class SpiderProbeService : Service() {
             // 结果落盘之后再停心跳，避免主进程先看到心跳断、误判成崩溃
             beater.interrupt()
             runCatching { heart.delete() }
+            // stopSelf 只停 Service，进程里一旦有 WebView / jar 起的常驻线程就不会退出，
+            // 它会一直占着 WebView 数据目录锁，主进程随后创建 WebView 直接崩。
+            // 结果已经落盘、心跳已停，这里直接结束进程。
             stopSelf()
+            android.os.Process.killProcess(android.os.Process.myPid())
         }.apply { name = "spider-probe" }.start()
         return Binder()
     }
