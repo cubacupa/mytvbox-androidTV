@@ -7,14 +7,19 @@ import android.view.Gravity
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import coil.load
+import com.cubacupa.mytvbox.DoubanStore
 import com.cubacupa.mytvbox.KazumiApi
+import com.cubacupa.mytvbox.NetUrl
 import com.cubacupa.mytvbox.R
 import com.cubacupa.mytvbox.SearchHistory
 import com.cubacupa.mytvbox.Site
@@ -32,7 +37,7 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.IdentityHashMap
 
-/** 手机搜索页：搜索框 + 历史 chip + 单站/聚合，2 列结果 */
+/** 手机搜索页：搜索框 + 历史 chip + 单站/聚合，单列横条结果（海报 + 片名 + 源站） */
 class MobileSearchActivity : AppCompatActivity() {
 
     private lateinit var input: EditText
@@ -48,7 +53,13 @@ class MobileSearchActivity : AppCompatActivity() {
     /** 聚合时结果来自哪个站——点开详情必须回指原站，否则会拿当前站的 id 去别的站请求 */
     private val siteOfVod = IdentityHashMap<Vod, String>()
     private val repo by lazy { MobileRepo(this) }
-    private val adapter = ResultAdapter { openDetail(it) }
+    private val adapter = ResultAdapter(
+        { openDetail(it) },
+        { v -> siteOfVod[v]?.let { key -> repo.sites.firstOrNull { it.key == key }?.name }.orEmpty() },
+    )
+
+    /** 豆瓣分数/海报异步补回后刷新卡片 */
+    private val doubanListener: () -> Unit = { adapter.refreshDouban() }
 
     companion object {
         /** 同时在跑几个站：手机核多，8 条车道足够铺满又不至于把站点打爆 */
@@ -138,9 +149,9 @@ class MobileSearchActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(MUi.MATCH, 0, 1f)
         }
         grid = RecyclerView(this).apply {
-            layoutManager = GridLayoutManager(this@MobileSearchActivity, 2)
+            layoutManager = LinearLayoutManager(this@MobileSearchActivity)
             adapter = this@MobileSearchActivity.adapter
-            setPadding(MUi.dp(this@MobileSearchActivity, 10), 0, MUi.dp(this@MobileSearchActivity, 10), MUi.dp(this@MobileSearchActivity, 16))
+            setPadding(0, 0, 0, MUi.dp(this@MobileSearchActivity, 16))
         }
         wrap.addView(grid, android.widget.FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH))
         empty = MUi.text(this, "", 14f, R.color.m_text_3).apply {
@@ -159,6 +170,7 @@ class MobileSearchActivity : AppCompatActivity() {
         }
         repo.onReady = { syncSiteLabel() }
         syncSiteLabel()
+        DoubanStore.addListener(doubanListener)
     }
 
     private fun renderHistory() {
@@ -301,45 +313,121 @@ class MobileSearchActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        DoubanStore.removeListener(doubanListener)
         job?.cancel()
         worker?.cancel()
         super.onDestroy()
     }
 
-    /** 结果卡片复用点播的样式，这里单独写一份避免耦合 View 内部类 */
-    private inner class ResultAdapter(private val onClick: (Vod) -> Unit) : RecyclerView.Adapter<ResultAdapter.VH>() {
+    /** 结果卡片：左侧小海报 + 片名/年份分类 + 源站 chip，单列横条 */
+    private inner class ResultAdapter(
+        private val onClick: (Vod) -> Unit,
+        private val sourceOf: (Vod) -> String,
+    ) : RecyclerView.Adapter<VH>() {
         private val items = mutableListOf<Vod>()
         fun submit(list: List<Vod>) { items.clear(); items += list; notifyDataSetChanged() }
+        /** 豆瓣分数/海报异步补回后，只重绑可见项 */
+        fun refreshDouban() { notifyItemRangeChanged(0, items.size) }
 
-        inner class VH(val row: LinearLayout, val name: TextView, val meta: TextView) : RecyclerView.ViewHolder(row)
 
         override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): VH {
             val ctx = parent.context
             val row = LinearLayout(ctx).apply {
-                orientation = LinearLayout.VERTICAL
+                orientation = LinearLayout.HORIZONTAL
                 layoutParams = RecyclerView.LayoutParams(MUi.MATCH, MUi.WRAP).apply {
-                    setMargins(MUi.dp(ctx, 4), MUi.dp(ctx, 6), MUi.dp(ctx, 4), MUi.dp(ctx, 6))
+                    setMargins(MUi.dp(ctx, 10), MUi.dp(ctx, 5), MUi.dp(ctx, 10), MUi.dp(ctx, 5))
                 }
-                setPadding(MUi.dp(ctx, 12), MUi.dp(ctx, 12), MUi.dp(ctx, 12), MUi.dp(ctx, 12))
+                setPadding(MUi.dp(ctx, 8), MUi.dp(ctx, 8), MUi.dp(ctx, 10), MUi.dp(ctx, 8))
                 background = MUi.ripple(ctx, MUi.round(ctx, MUi.color(ctx, R.color.m_surface), 10))
                 isClickable = true
-                minimumHeight = MUi.dp(ctx, 84)
+                gravity = Gravity.CENTER_VERTICAL
             }
-            val name = MUi.text(ctx, "", 14f, R.color.m_text)
-            row.addView(name)
+            // 海报盒：右上角叠豆瓣分
+            val posterBox = FrameLayout(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(MUi.dp(ctx, 56), MUi.dp(ctx, 78))
+            }
+            val poster = ImageView(ctx).apply {
+                layoutParams = FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH)
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = android.graphics.drawable.ColorDrawable(MUi.color(ctx, R.color.m_surface_2))
+            }
+            posterBox.addView(poster)
+            val score = TextView(ctx).apply {
+                layoutParams = FrameLayout.LayoutParams(MUi.WRAP, MUi.WRAP, Gravity.TOP or Gravity.START).apply {
+                    leftMargin = MUi.dp(ctx, 2); topMargin = MUi.dp(ctx, 2)
+                }
+                textSize = 9f
+                setTextColor(MUi.color(ctx, R.color.m_on_accent))
+                background = MUi.round(ctx, MUi.color(ctx, R.color.m_accent), 5)
+                setPadding(MUi.dp(ctx, 3), MUi.dp(ctx, 1), MUi.dp(ctx, 3), MUi.dp(ctx, 1))
+                visibility = View.GONE
+            }
+            posterBox.addView(score)
+            row.addView(posterBox)
+
+            val info = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f).apply {
+                    marginStart = MUi.dp(ctx, 10)
+                }
+            }
+            val name = MUi.text(ctx, "", 14f, R.color.m_text, bold = true).apply { maxLines = 2 }
+            info.addView(name)
             val meta = MUi.text(ctx, "", 11f, R.color.m_text_3).apply {
-                layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply { topMargin = MUi.dp(ctx, 6) }
+                layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply { topMargin = MUi.dp(ctx, 4) }
+                maxLines = 1
             }
-            row.addView(meta)
-            return VH(row, name, meta)
+            info.addView(meta)
+            val source = MUi.text(ctx, "", 11f, R.color.m_text_2).apply {
+                layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply { topMargin = MUi.dp(ctx, 6) }
+                background = MUi.round(ctx, MUi.color(ctx, R.color.m_accent_soft), 4)
+                setPadding(MUi.dp(ctx, 6), MUi.dp(ctx, 2), MUi.dp(ctx, 6), MUi.dp(ctx, 2))
+                maxLines = 1
+            }
+            info.addView(source)
+            row.addView(info)
+            return VH(row, poster, name, meta, source, score)
         }
 
         override fun onBindViewHolder(holder: VH, position: Int) {
             val v = items[position]
             holder.name.text = v.name
-            holder.meta.text = listOf(v.year, v.type).filter { it.isNotBlank() }.joinToString(" · ")
+            holder.meta.text = listOf(v.year, v.type, v.remark)
+                .filter { it.isNotBlank() }.distinct().joinToString(" · ")
+            val src = sourceOf(v)
+            holder.source.text = src
+            holder.source.visibility = if (src.isBlank()) View.GONE else View.VISIBLE
+
+            val s = DoubanStore.scoreOf(v)
+            if (s.isBlank()) holder.score.visibility = View.GONE
+            else { holder.score.text = s; holder.score.visibility = View.VISIBLE }
+
+            val raw = v.pic.ifBlank { DoubanStore.coverOf(v) }
+            val net = NetUrl.parse(raw)
+            if (net.url != holder.boundUrl) {
+                holder.boundUrl = net.url
+                if (net.url.isBlank()) holder.poster.setImageDrawable(null)
+                else holder.poster.load(net.url) {
+                    crossfade(false)
+                    val hb = okhttp3.Headers.Builder()
+                    DoubanStore.headersFor(net.url).forEach { (k, value) -> hb.set(k, value) }
+                    net.headers.forEach { (k, value) -> hb.set(k, value) }
+                    val h = hb.build()
+                    if (h.size > 0) headers(h)
+                }
+            }
             holder.row.setOnClickListener { onClick(v) }
         }
         override fun getItemCount() = items.size
     }
+
+    class VH(
+        val row: LinearLayout,
+        val poster: ImageView,
+        val name: TextView,
+        val meta: TextView,
+        val source: TextView,
+        val score: TextView,
+        var boundUrl: String = "",
+    ) : RecyclerView.ViewHolder(row)
 }
