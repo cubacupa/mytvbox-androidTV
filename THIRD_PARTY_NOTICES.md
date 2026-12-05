@@ -2,6 +2,15 @@
 
 myTVBox 内置了以下第三方组件。各组件的版权归其作者所有，本项目不主张其权利。
 
+本项目整体以 GNU GPL v3 发布，全文见 [LICENSE](LICENSE)。
+
+## 所依据的开源实现
+
+磁力流式播放实现（`app/src/main/java/com/cubacupa/mytvbox/magnet/MagnetStream.java`）基于
+[MarcoMovie](https://github.com/tvbw/MarcoMovie)（`android/src/main/java/com/pilipala/marcomovie/MagnetStream.java`）
+改写而成。MarcoMovie 以 GNU GPL v3（GPL-3.0-only）发布，其版权归该项目作者所有。
+据此，本项目整体以 GNU GPL v3 发布。
+
 ## 磁力播放引擎
 
 | 组件 | 版本 | 许可 | 用途 |

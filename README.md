@@ -30,6 +30,7 @@ Android 电视 / 手机双端影视播放器。同一个 APK，装到电视上�
 - 手机端三档主题：浅色 / 深色 / 跟随系统
 - 电视端纯遥控器操作，海报墙焦点导航
 - 播放器支持手势快进退（手机）、长按预览、字幕与音轨切换
+- 磁力链接直接播放：内置 BT 引擎边下边播，支持快进，退出播放页自动清理缓存
 
 ## 安装
 
@@ -58,3 +59,11 @@ adb install -r mytvbox-1.1.0.apk
 ## 说明
 
 播放内容均来自第三方接口，本应用不提供、不存储任何影视资源，仅供个人学习与研究使用。
+
+## 许可
+
+本项目以 [GNU General Public License v3.0](LICENSE) 发布。
+
+Copyright (C) 2026 myTVBox contributors
+
+用到的第三方组件及其许可全文见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，同时随 APK 打包在 `assets/third_party_notices.txt`。
