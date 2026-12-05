@@ -74,6 +74,20 @@ object SpiderEngine {
     private fun jarFile(ctx: Context) = File(ctx.cacheDir, JAR_NAME)
 
     /**
+     * jar 缓存只有一个固定文件名，不记来源就会串台：先用了 A 接口的解析库，再换 B 接口，
+     * 只要旧文件还是个合法 jar 就继续用它，于是报「Didn't find class ...XBPQ」。
+     * 旁边存一份下载地址，地址变了就重下。
+     */
+    private fun jarSrcFile(ctx: Context) = File(ctx.cacheDir, "$JAR_NAME.src")
+
+    private fun jarFrom(ctx: Context, url: String?): Boolean {
+        if (url == null) return true
+        val f = jarSrcFile(ctx)
+        if (!f.isFile) return false
+        return runCatching { f.readText().trim() == url }.getOrDefault(false)
+    }
+
+    /**
      * 只凭「文件存在且非空」判断 jar 可用太松：接口返回 404 网页、半截下载、旧版本残留
      * 都会被当成 jar 直接喂给 DexClassLoader，ART 解 zip 时就地崩掉，连 Java 异常都没有。
      * 这里先验 zip 魔数和 classes.dex，坏包当场作废重下。
@@ -89,6 +103,37 @@ object SpiderEngine {
             java.util.zip.ZipFile(f).use { zip -> zip.getEntry("classes.dex") != null }
         } catch (_: Throwable) {
             false
+        }
+    }
+
+    /** 下载并落盘一份 jar，失败抛异常（由调用方决定是否沿用旧缓存） */
+    private fun downloadJar(ctx: Context, url: String, expectMd5: String?) {
+        val req = Request.Builder().url(url).build()
+        // 老电视的证书库验不过新证书链，宽松通道兜一次（见 NetFallback）
+        NetFallback.execute(client, req, "spider").use { resp ->
+            mark("下载响应 HTTP ${resp.code}")
+            if (!resp.isSuccessful) throw Exception("下载失败 HTTP ${resp.code}")
+            val body = resp.body ?: throw Exception("下载返回空")
+            val tmp = File(ctx.cacheDir, "$JAR_NAME.tmp")
+            body.byteStream().use { input -> tmp.outputStream().use { out -> input.copyTo(out) } }
+            mark("下载完成 ${tmp.length()} 字节")
+            // 404 页面 / 跳转页 / 半截包都不能喂给 DexClassLoader，ART 解 zip 时会原生崩
+            if (!jarUsable(tmp)) {
+                tmp.delete()
+                mark("下载内容不是有效 jar")
+                throw Exception("接口返回的解析库不是有效 jar（可能返回了网页或 404 页面）")
+            }
+            if (expectMd5 != null && md5(tmp) != expectMd5) {
+                tmp.delete()
+                throw Exception("jar md5 校验失败，源站可能已更新")
+            }
+            val dest = jarFile(ctx)
+            if (!tmp.renameTo(dest)) {
+                dest.delete()
+                if (!tmp.renameTo(dest)) throw Exception("jar 落盘失败")
+            }
+            runCatching { jarSrcFile(ctx).writeText(url) }
+            mark("jar 已就位 ${dest.length()} 字节")
         }
     }
 
@@ -182,7 +227,7 @@ object SpiderEngine {
                 }
             }
             mark("检查 jar 缓存：存在=${jar.exists()} 大小=${if (jar.exists()) jar.length() else 0}")
-            var valid = jarUsable(jar)
+            var valid = jarUsable(jar) && jarFrom(ctx, url)
             mark("jar 结构校验：${if (valid) "通过" else "不通过（作废重下）"}")
             if (valid && expectMd5 != null) {
                 val actual = md5(jar)
@@ -196,27 +241,17 @@ object SpiderEngine {
                 }
                 mark("开始下载 jar：$url")
                 Log.w(TAG, "jar 不存在或校验不过，下载：$url")
-                val req = Request.Builder().url(url).build()
-                // 老电视的证书库验不过新证书链，宽松通道兜一次（见 NetFallback）
-                NetFallback.execute(client, req, "spider").use { resp ->
-                    mark("下载响应 HTTP ${resp.code}")
-                    if (!resp.isSuccessful) return@withContext Result.failure(Exception("下载失败 HTTP ${resp.code}"))
-                    val body = resp.body ?: return@withContext Result.failure(Exception("下载返回空"))
-                    val tmp = File(ctx.cacheDir, "$JAR_NAME.tmp")
-                    body.byteStream().use { input -> tmp.outputStream().use { out -> input.copyTo(out) } }
-                    mark("下载完成 ${tmp.length()} 字节")
-                    // 404 页面 / 跳转页 / 半截包都不能喂给 DexClassLoader，ART 解 zip 时会原生崩
-                    if (!jarUsable(tmp)) {
-                        tmp.delete()
-                        mark("下载内容不是有效 jar")
-                        return@withContext Result.failure(Exception("接口返回的解析库不是有效 jar（可能返回了网页或 404 页面）"))
+                // 地址换过但新 jar 拿不下来时，本地那份结构还完整就先顶着用。
+                // 升级前本来就是「有文件就用」，不能因为多了一道来源校验反而让原本能跑的接口彻底打不开。
+                val got = runCatching { downloadJar(ctx, url, expectMd5) }
+                if (got.isFailure) {
+                    val err = got.exceptionOrNull()
+                    if (jarUsable(jar)) {
+                        Log.w(TAG, "jar 下载失败，沿用本地缓存：${err?.message}")
+                        mark("下载失败（${err?.message}），沿用本地缓存 jar")
+                    } else {
+                        return@withContext Result.failure(Exception("解析库下载失败：${err?.message}"))
                     }
-                    if (expectMd5 != null && md5(tmp) != expectMd5) {
-                        tmp.delete()
-                        return@withContext Result.failure(Exception("jar md5 校验失败，源站可能已更新"))
-                    }
-                    if (tmp.exists()) tmp.renameTo(jar)
-                    mark("jar 已就位 ${jar.length()} 字节")
                 }
             }
 
