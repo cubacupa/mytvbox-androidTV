@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -90,6 +91,32 @@ class PlayLauncher(
                     } catch (e: Throwable) {
                         Trace.e("play", "playerContent 失败: ${e.message}")
                     }
+                }
+
+                // 磁力站点给的是 magnet: 链接：本机拉起引擎边下边播，转成本地地址再进播放页
+                if (page.startsWith("magnet:", ignoreCase = true)) {
+                    onStatus("磁力链接，正在找资源…")
+                    val local = try {
+                        withTimeout(6 * 60_000) { MagnetPlayback.resolve(activity, page, onStatus) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        val tip = e.message?.takeIf { it.isNotBlank() } ?: "磁力播放失败"
+                        Trace.e("play", "MAGNET 失败: $tip")
+                        onStatus(tip)
+                        Toast.makeText(activity, tip, Toast.LENGTH_LONG).show()
+                        return@launch
+                    }
+                    onStatus("播放：$label")
+                    Trace.i("play", "MAGNET $local")
+                    launched = true
+                    onResult(true)
+                    openPlayer(
+                        mobile, local, label, emptyMap(), "",
+                        progId, eps, epNames, epIdx, progBase, nameBase,
+                        owner.key, owner.spiderClass.orEmpty(), owner.ext, flag,
+                    )
+                    return@launch
                 }
 
                 // 部分插件站（爱新/花卷系）把网盘分享封成 base64 JSON 当线路地址，

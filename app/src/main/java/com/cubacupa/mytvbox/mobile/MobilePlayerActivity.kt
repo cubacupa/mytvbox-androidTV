@@ -10,6 +10,7 @@ import android.os.Looper
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
+import com.cubacupa.mytvbox.MagnetPlayback
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -791,5 +792,11 @@ class MobilePlayerActivity : AppCompatActivity() {
     }
 
     override fun onStop() { saveProgress(); super.onStop() }
-    override fun onDestroy() { saveProgress(); releasePlayer(); super.onDestroy() }
+    override fun onDestroy() {
+        saveProgress()
+        releasePlayer()
+        // 磁力会话跟着播放页走：停引擎、删这次下载的缓存
+        MagnetPlayback.stop()
+        super.onDestroy()
+    }
 }

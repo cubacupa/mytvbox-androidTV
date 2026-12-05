@@ -21,6 +21,8 @@ import com.cubacupa.mytvbox.mobile.MobileHomeActivity
 class EntryActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 上次被系统杀掉留下的磁力缓存，进 App 顺手清掉
+        Thread { MagnetPlayback.cleanStale(applicationContext) }.start()
         val target = if (isTv(this)) MainActivity::class.java else MobileHomeActivity::class.java
         val i = Intent(this, target)
         // 把外部传入的 find/probe 等调试参数原样带过去

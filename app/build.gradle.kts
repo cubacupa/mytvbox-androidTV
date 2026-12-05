@@ -61,7 +61,8 @@ android {
     sourceSets {
         getByName("main") {
             if (System.getenv("MYTVBOX_ARM32") == "1") {
-                jniLibs.srcDirs("src/arm32/jniLibs")
+                // 两个目录都要留：arm32 壳 + 磁力引擎的 so
+                jniLibs.srcDirs("src/main/jniLibs", "src/arm32/jniLibs")
             }
         }
     }
@@ -88,4 +89,7 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer:1.4.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.4.1")
     implementation("androidx.media3:media3-ui:1.4.1")
+
+    // 磁力播放引擎：so 在 src/main/jniLibs（armeabi-v7a + arm64-v8a）
+    implementation(files("libs/jlibtorrent-2.0.12.9.jar"))
 }

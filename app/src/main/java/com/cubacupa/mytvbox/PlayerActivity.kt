@@ -1049,6 +1049,8 @@ class PlayerActivity : AppCompatActivity() {
         saveProgress()
         clockHandler.removeCallbacks(clockTick)
         releasePlayer()
+        // 磁力会话跟着播放页走：停引擎、删这次下载的缓存
+        MagnetPlayback.stop()
         super.onDestroy()
     }
 }
