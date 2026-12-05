@@ -11,6 +11,8 @@ import coil.load
 class VodAdapter(
     private val items: MutableList<Vod> = mutableListOf(),
     private val onClick: (Vod) -> Unit,
+    /** 搜索结果在片名右侧标出来源站；其它页面不传，保持原样 */
+    private val siteNameOf: (Vod) -> String = { "" },
 ) : RecyclerView.Adapter<VodAdapter.VH>() {
 
     class VH(v: View) : RecyclerView.ViewHolder(v) {
@@ -18,6 +20,7 @@ class VodAdapter(
         val poster: ImageView = v.findViewById(R.id.poster)
         val badge: TextView = v.findViewById(R.id.badge)
         val name: TextView = v.findViewById(R.id.name)
+        val siteName: TextView = v.findViewById(R.id.siteName)
         val remark: TextView = v.findViewById(R.id.remark)
     }
 
@@ -57,6 +60,9 @@ class VodAdapter(
     override fun onBindViewHolder(holder: VH, position: Int) {
         val v = items[position]
         holder.name.text = v.name
+        val siteName = siteNameOf(v)
+        holder.siteName.text = siteName
+        holder.siteName.visibility = if (siteName.isBlank()) View.GONE else View.VISIBLE
         holder.remark.text = v.remark
 
         val score = DoubanStore.scoreOf(v)

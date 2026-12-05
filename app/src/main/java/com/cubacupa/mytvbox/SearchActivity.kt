@@ -58,7 +58,7 @@ class SearchActivity : AppCompatActivity() {
     private lateinit var adapter: VodAdapter
 
     private val handler = Handler(Looper.getMainLooper())
-    private val siteOfVod = IdentityHashMap<Vod, String>()
+    private val siteOfVod = IdentityHashMap<Vod, Site>()
     private val doubanListener: () -> Unit = { adapter.refreshDouban() }
 
     private var job: Job? = null
@@ -90,7 +90,7 @@ class SearchActivity : AppCompatActivity() {
         DoubanStore.addListener(doubanListener)
         NavBar.build(this, navBar, NavBar.VOD)
 
-        adapter = VodAdapter { v -> openDetail(v) }
+        adapter = VodAdapter(onClick = { v -> openDetail(v) }, siteNameOf = { siteOfVod[it]?.name.orEmpty() })
         grid.layoutManager = GridLayoutManager(this, 4)
         grid.adapter = adapter
         grid.addItemDecoration(object : RecyclerView.ItemDecoration() {
@@ -317,7 +317,7 @@ class SearchActivity : AppCompatActivity() {
                     Trace.i("search", "${hit.site.key} 失败：${hit.err}")
                 } else {
                     Trace.i("search", "${hit.site.key} ${list.size} 条 ${hit.ms}ms")
-                    list.forEach { siteOfVod[it] = hit.site.key }
+                    list.forEach { siteOfVod[it] = hit.site }
                     found.addAll(list)
                 }
                 // 边搜边出结果：不等全站跑完才显示
@@ -378,7 +378,7 @@ class SearchActivity : AppCompatActivity() {
 
     /** 聚合结果必须按 site_key 回指原站，否则会用当前站去请求别的站 id */
     private fun openDetail(vod: Vod) {
-        val key = siteOfVod[vod] ?: currentSite?.key ?: return
+        val key = siteOfVod[vod]?.key ?: currentSite?.key ?: return
         val cfg = ConfigRepository.cachedConfig(this)
         val pool = cfg?.sites.orEmpty() + KazumiApi.sites(this)
         val site = pool.firstOrNull { it.key == key } ?: return
