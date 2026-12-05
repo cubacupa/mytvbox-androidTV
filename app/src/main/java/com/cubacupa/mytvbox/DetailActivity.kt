@@ -303,16 +303,37 @@ class DetailActivity : AppCompatActivity() {
         val clazz = s.spiderClass ?: return
         lifecycleScope.launch {
             // 目录型站点的 id 不是详情 id，得先把目录展开，多给点时间
-            val d = try {
-                withTimeoutOrNull(if (v.isFolder) 45_000 else 15_000) {
+            val detailTimeout = if (v.isFolder) 45_000L else 15_000L
+            var d = try {
+                withTimeoutOrNull(detailTimeout) {
                     SpiderEngine.detailFor(clazz, s.ext, v)
                 }
             } catch (e: Throwable) {
                 null
             }
+            // 第一次进详情页时 jar 可能刚初始化完、站点 detail 也偶发超时。
+            // 此时列表项里那条「正片」会被当成全部剧集画出来，要第二次进来才正常。
+            // 拿不到线路就隔一会儿再取一次，再失败才降级到全站搜源。
+            if (d == null || !d.hasPlay) {
+                kotlinx.coroutines.delay(1_200)
+                d = try {
+                    withTimeoutOrNull(minOf(detailTimeout, 8_000L)) {
+                        SpiderEngine.detailFor(clazz, s.ext, v)
+                    }
+                } catch (e: Throwable) {
+                    null
+                }
+            }
             if (d != null && d.hasPlay) {
                 applyDetail(d, s.name)
                 playBtn.requestFocus()
+                return@launch
+            }
+            // 详情没取到，但列表/历史已经带了线路（onCreate 已按它画好分集）。
+            // 第一次进详情页时这个站的详情接口常常来不及返回，这里一旦 clear，
+            // 本来有的分集就被抹掉，变成「退出再进才正常」。有线路就直接留着用。
+            if (v.hasPlay) {
+                status.text = ""
                 return@launch
             }
             status.text = ""
