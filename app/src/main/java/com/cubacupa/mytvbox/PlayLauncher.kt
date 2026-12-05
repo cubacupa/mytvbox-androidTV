@@ -282,11 +282,13 @@ class PlayLauncher(
             return when (disk) {
                 "quark" -> {
                     val id = inner.optString("c")
-                    if (id.length in 8..16) "https://pan.quark.cn/s/$id" else null
+                    if (id.length !in 8..16) null else
+                        withFileName("https://pan.quark.cn/s/$id", inner.optString("e"))
                 }
                 "uc" -> {
                     val id = inner.optString("c")
-                    if (id.length in 8..24) "https://drive.uc.cn/s/$id" else null
+                    if (id.length !in 8..24) null else
+                        withFileName("https://drive.uc.cn/s/$id", inner.optString("e"))
                 }
                 "baidu" -> {
                     // e 是 surl（去掉前缀 1），f 是提取码
@@ -313,6 +315,10 @@ class PlayLauncher(
                 else -> null
             }
         }
+
+        /** 把封装里的真实文件名带在 URL 上，播放时按名字精确定位，别落到分享里第一个文件 */
+        private fun withFileName(base: String, name: String): String =
+            if (name.isBlank()) base else "$base#fn=" + java.net.URLEncoder.encode(name, "UTF-8")
 
         /**
          * 玩偶哥哥这类站把线路地址直接写成网盘 App 的分享码 JSON：

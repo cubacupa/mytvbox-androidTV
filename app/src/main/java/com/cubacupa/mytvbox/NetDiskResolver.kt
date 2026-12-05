@@ -180,8 +180,8 @@ object NetDiskResolver {
             Trace.i("netdisk", "resolve ${disk.name} id=$id")
             try {
                 when (disk) {
-                    Disk.QUARK -> resolveQuark(id, fileIndex(pageUrl))
-                    Disk.UC -> resolveUc(id, fileIndex(pageUrl))
+                    Disk.QUARK -> resolveQuark(id, fileIndex(pageUrl), wantedName(pageUrl))
+                    Disk.UC -> resolveUc(id, fileIndex(pageUrl), wantedName(pageUrl))
                     Disk.BAIDU -> resolveBaidu(pageUrl)
                     Disk.XUNLEI -> resolveXunlei(pageUrl)
                     Disk.ALI -> resolveAli(id, pageUrl, onProgress)
@@ -224,6 +224,11 @@ object NetDiskResolver {
     /** 展开后的地址带「第几个文件」标记，播放时按它挑文件 */
     fun fileIndex(url: String): Int =
         Regex("#tvbox_fi=(\\d+)").find(url)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+
+    /** 单集封装带的精确文件名，优先按它定位，避免同一分享多文件时落到第一个 */
+    fun wantedName(url: String): String =
+        Regex("[#&]fn=([^&#]+)").find(url)?.groupValues?.get(1)
+            ?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrNull() }.orEmpty()
 
     private val VID_RE = Regex("\\.(mp4|mkv|iso|m2ts|mts|m3u8|ts|avi|mov|flv|wmv|rmvb|rm|mpg|vob|m4v)$", RegexOption.IGNORE_CASE)
 
@@ -1503,7 +1508,7 @@ object NetDiskResolver {
     private val quarkHost = "https://drive-pc.quark.cn/1/clouddrive"
     private val quarkHome = "https://pan.quark.cn/"
 
-    private fun resolveQuark(pwdId: String, pick: Int = 0): Result? {
+    private fun resolveQuark(pwdId: String, pick: Int = 0, wantName: String = ""): Result? {
         var ck = cookie("pan.quark.cn")
         if (!ck.contains("__pus") && !ck.contains("__puus")) {
             lastError = "夸克未登录"
@@ -1547,7 +1552,11 @@ object NetDiskResolver {
             if (isVideo(it)) vids += it
         }
         vids.sortBy { it.optString("file_name") }
-        val picked = vids.getOrNull(pick) ?: vids.firstOrNull()
+        // 单集封装带精确文件名时按名字定位；同一分享挂多个画质文件，按序号会全落到第一个
+        val byName = if (wantName.isNotBlank()) vids.firstOrNull { it.optString("file_name") == wantName } else null
+        if (wantName.isNotBlank() && byName == null)
+            Trace.i("netdisk", "夸克分享里没有 ${wantName.take(50)}，退回第 ${pick + 1} 个")
+        val picked = byName ?: vids.getOrNull(pick) ?: vids.firstOrNull()
         if (picked == null) { lastError = "分享里没找到视频"; Trace.i("netdisk", "夸克分享里没找到视频"); return null }
         val fileFid = picked.optString("fid")
         val fileToken = picked.optString("share_fid_token")
@@ -1891,7 +1900,7 @@ object NetDiskResolver {
     private val ucHost = "https://pc-api.uc.cn/1/clouddrive"
     private val ucHome = "https://drive.uc.cn/"
 
-    private fun resolveUc(pwdId: String, pick: Int = 0): Result? {
+    private fun resolveUc(pwdId: String, pick: Int = 0, wantName: String = ""): Result? {
         var ck = cookie("drive.uc.cn")
         if (!ck.contains("__pus") && !ck.contains("__puus")) {
             lastError = "UC 未登录"
@@ -1924,7 +1933,10 @@ object NetDiskResolver {
             if (isVideo(it)) vids += it
         }
         vids.sortBy { it.optString("file_name") }
-        val picked = vids.getOrNull(pick) ?: vids.firstOrNull()
+        val byName = if (wantName.isNotBlank()) vids.firstOrNull { it.optString("file_name") == wantName } else null
+        if (wantName.isNotBlank() && byName == null)
+            Trace.i("netdisk", "UC 分享里没有 ${wantName.take(50)}，退回第 ${pick + 1} 个")
+        val picked = byName ?: vids.getOrNull(pick) ?: vids.firstOrNull()
         if (picked == null) { lastError = "UC 分享里没找到视频"; Trace.i("netdisk", "UC 分享里没找到视频"); return null }
         val videoName = picked.optString("file_name")
         val fileFid = picked.optString("fid")
