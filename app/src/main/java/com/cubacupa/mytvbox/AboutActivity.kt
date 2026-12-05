@@ -57,6 +57,10 @@ class AboutActivity : AppCompatActivity() {
             "Android · Media3" to "界面与媒体播放能力",
         ))
         fillDisclaimer()
+
+        findViewById<TextView>(R.id.aboutLicense).setOnClickListener {
+            LicensesActivity.open(this)
+        }
     }
 
     private inline fun <T> safe(block: () -> T): T = try {

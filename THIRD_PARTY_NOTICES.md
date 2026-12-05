@@ -13,11 +13,11 @@ myTVBox 内置了以下第三方组件。各组件的版权归其作者所有，
 
 ## 磁力播放引擎
 
-| 组件 | 版本 | 许可 | 用途 |
-| --- | --- | --- | --- |
-| [frostwire-jlibtorrent](https://github.com/frostwire/frostwire-jlibtorrent) | 2.0.12.9 | MIT | libtorrent 的 Java 封装层（`app/libs/jlibtorrent-2.0.12.9.jar`） |
-| [libtorrent](https://github.com/arvidn/libtorrent) | 2.0.12.9 | BSD 3-Clause | BitTorrent 协议实现，静态编译进 `libjlibtorrent-2.0.12.9.so` |
-| [Boost](https://www.boost.org/) | — | Boost Software License 1.0 | libtorrent 的依赖，静态编译进同一 so |
+- **frostwire-jlibtorrent** 2.0.12.9 — MIT — libtorrent 的 Java 封装层，`app/libs/jlibtorrent-2.0.12.9.jar`
+- **libtorrent** 2.0.12.9 — BSD 3-Clause — BitTorrent 协议实现，静态编译进 `libjlibtorrent-2.0.12.9.so`
+- **Boost** — Boost Software License 1.0 — libtorrent 的依赖，静态编译进同一 so
+
+上游地址：`github.com/frostwire/frostwire-jlibtorrent`、`github.com/arvidn/libtorrent`、`boost.org`
 
 MIT 与 BSD 3-Clause 均允许闭源分发，条件是保留版权声明与许可全文。以下为原文。
 

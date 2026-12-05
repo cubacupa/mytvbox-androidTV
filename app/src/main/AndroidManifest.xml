@@ -50,6 +50,7 @@
         <activity android:name=".VodMarkActivity" android:exported="false" />
         <activity android:name=".SearchActivity" android:exported="false" />
         <activity android:name=".AboutActivity" android:exported="false" />
+        <activity android:name=".LicensesActivity" android:exported="false" />
         <activity android:name=".SniffActivity" android:exported="false"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
             android:configChanges="orientation|screenSize|keyboardHidden" />
@@ -74,6 +75,8 @@
         <activity android:name=".mobile.MobileMarkActivity" android:exported="false"
             android:theme="@style/Theme.Mobile" android:screenOrientation="portrait" />
         <activity android:name=".mobile.MobileAboutActivity" android:exported="false"
+            android:theme="@style/Theme.Mobile" android:screenOrientation="portrait" />
+        <activity android:name=".mobile.MobileLicensesActivity" android:exported="false"
             android:theme="@style/Theme.Mobile" android:screenOrientation="portrait" />
         <activity android:name=".mobile.MobilePlayerActivity" android:exported="false"
             android:theme="@style/Theme.Mobile.Player" android:launchMode="singleTop"

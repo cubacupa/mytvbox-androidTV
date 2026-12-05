@@ -78,6 +78,22 @@ class MobileAboutActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP).apply { topMargin = MUi.dp(this@MobileAboutActivity, 8) }
             gravity = Gravity.CENTER_HORIZONTAL
         })
+        card.addView(MUi.divider(this).apply {
+            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.dp(this@MobileAboutActivity, 1)).apply {
+                topMargin = MUi.dp(this@MobileAboutActivity, 16)
+            }
+        })
+        card.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            setOnClickListener { MobileLicensesActivity.open(this@MobileAboutActivity) }
+            layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.dp(this@MobileAboutActivity, 44))
+            addView(MUi.text(this@MobileAboutActivity, "开源许可", 13f, R.color.m_text).apply {
+                layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
+            })
+            addView(MUi.text(this@MobileAboutActivity, "›", 16f, R.color.m_text_3))
+        })
         box.addView(card)
     }
 }
