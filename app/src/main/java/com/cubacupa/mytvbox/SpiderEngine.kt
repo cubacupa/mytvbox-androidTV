@@ -160,6 +160,20 @@ object SpiderEngine {
     }
 
     /**
+     * 站点 ext 可能是相对配置地址的路径（`./h/6Vip.json`）。
+     * 原版宿主会先按配置文件所在目录补全再传给 spider：像 XBPQ 这种类拿到相对串
+     * 直接当 url 请求就 NPE（异常 message 是 null，界面上只能看到「失败：null」）。
+     * 补不出来就原样给，别把绝对地址的 ext 也改坏。
+     */
+    private fun absExt(ext: String?): String? {
+        val e = ext?.trim() ?: return null
+        if (e.isEmpty()) return null
+        if (!(e.startsWith("./") || e.startsWith("../") || e.startsWith("/"))) return e
+        val base = appContext?.let { ConfigRepository.getConfigUrl(it) }
+        return joinRel(base, e) ?: e
+    }
+
+    /**
      * 相对地址补全。这里不能用 URI.resolve：配置走镜像前缀时（如
      * `https://ghfast.top/https://raw.githubusercontent.com/.../vip2.json`），
      * resolve 会把它规范化成 `https://ghfast.top/https:/raw...`，少一个斜杠，下载必然 404。
@@ -167,9 +181,18 @@ object SpiderEngine {
      */
     private fun joinRel(base: String?, rel: String): String? {
         if (base.isNullOrBlank() || !base.startsWith("http")) return null
-        val cut = base.lastIndexOf('/')
+        // 配置地址可能带 query/token，先截掉再找目录
+        val clean = base.substringBefore('?').substringBefore('#')
+        // 以 / 开头是「相对域名根」，不是相对目录
+        if (rel.startsWith("/")) {
+            val s = clean.indexOf("://") + 3
+            val e = clean.indexOf('/', s)
+            val origin = if (e < 0) clean else clean.substring(0, e)
+            return (origin + rel).takeIf { it.startsWith("http") }
+        }
+        val cut = clean.lastIndexOf('/')
         if (cut <= 7) return null
-        val out = StringBuilder(base.substring(0, cut + 1))
+        val out = StringBuilder(clean.substring(0, cut + 1))
         for (seg in rel.split('/')) {
             when (seg) {
                 "", "." -> {}
@@ -340,14 +363,15 @@ object SpiderEngine {
         // 初始化没成功时，这里再补一次：站点是用的时候才真正需要代理，
         // 补起来就不用让用户重启 App
         if (!initDone) ensureInit(cl)
-        val key = "$clazzName|$extend"
+        val ext = absExt(extend)
+        val key = "$clazzName|$ext"
         spiderCache[key]?.let { return it }
         val cls = cl.loadClass("com.github.catvod.spider.$clazzName")
         val inst = cls.getDeclaredConstructor().newInstance()
         // init(Context, String)
         try {
             cls.getMethod("init", Context::class.java, String::class.java)
-                .invoke(inst, appContext, extend ?: "")
+                .invoke(inst, appContext, ext ?: "")
         } catch (e: NoSuchMethodException) {
             cls.getMethod("init", Context::class.java).invoke(inst, appContext)
         }
