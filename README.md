@@ -34,7 +34,7 @@ Android 电视 / 手机双端影视播放器。同一个 APK，装到电视上�
 
 ## 安装
 
-到 [Releases](https://github.com/cubacupa/mytvbox-androidTV/releases) 下载 APK 安装，要求 Android 6.0（API 23）及以上。
+到 [Releases](https://github.com/cubacupa/mytvbox-atv-releases/releases) 下载 APK 安装，要求 Android 6.0（API 23）及以上。安装包发布在独立仓库，本仓库只放源码。
 
 电视上安装：
 
