@@ -121,7 +121,8 @@ internal class MobileLiveView(private val activity: AppCompatActivity) :
     /** 设置页可能刚把直播源换成别的接口，切回直播 Tab 时对一下指纹，变了就重载 */
     private fun signature(): String {
         val pool = collectLives()
-        return ConfigRepository.getLiveFrom(ctx) + "|" + ConfigRepository.getLiveUrl(ctx) + "|" +
+        return ConfigRepository.liveCleared(ctx).toString() + "|" +
+            ConfigRepository.getLiveFrom(ctx) + "|" + ConfigRepository.getLiveUrl(ctx) + "|" +
             pool.joinToString(",") { it.url }
     }
 
@@ -145,6 +146,10 @@ internal class MobileLiveView(private val activity: AppCompatActivity) :
      * 原 TVBox 配置的 lives 常指向本机代理（127.0.0.1），在手机上同样不可达，直接丢掉。
      */
     private fun collectLives(): List<LiveCfg> {
+        // 设置页明确清空过：不跟点播源的 lives，只用 App 自带内置表
+        if (ConfigRepository.liveCleared(ctx)) {
+            return listOf(LiveCfg("内置直播", BuiltinDefault.LIVE_URL))
+        }
         // 设置页把直播源绑到某个接口时，池子就是这个接口里的站点（可能好几个）
         val bound = ConfigRepository.liveFromSites(ctx)
         if (bound.isNotEmpty()) return bound

@@ -417,15 +417,18 @@ class MobileSettingsActivity : AppCompatActivity() {
         body.addView(box)
     }
 
-    /** 直播源清空后就是「跟随点播源」，不是没有直播 */
+    /** 清空就是真空：地址、源名、绑定、跟随回退一起清掉，不再自动填入点播源的直播源 */
     private fun clearLive() {
-        ConfigRepository.clearLiveUrl(this)
-        refreshLiveStatus()
+        ConfigRepository.clearLiveReally(this)
+        liveName.setText("")
+        liveUrl.setText("")
+        liveStatus.text = liveStatusText()
         refreshSummaries()
-        Toast.makeText(this, "已清空，改为跟随点播源", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show()
     }
 
     private fun liveStatusText(): String {
+        if (ConfigRepository.liveCleared(this)) return "当前：未配置"
         if (ConfigRepository.getLiveFrom(this).isNotBlank()) {
             val n = ConfigRepository.liveFromSites(this).size
             return "当前：${ConfigRepository.getLiveFromName(this)} · $n 个直播站点"

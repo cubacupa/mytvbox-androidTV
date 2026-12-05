@@ -26,6 +26,7 @@ object ConfigRepository {
     private const val KEY_LIVE_FROM = "live_from"
     private const val KEY_LIVE_FROM_NAME = "live_from_name"
     private const val KEY_LIVE_FROM_SITES = "live_from_sites"
+    private const val KEY_LIVE_CLEARED = "live_cleared"
     private const val KEY_SITE_KEY = "site_key"
 
     private val client = OkHttpClient.Builder()
@@ -104,8 +105,12 @@ object ConfigRepository {
     }
 
     // ---------- 独立直播源 ----------
-    /** 不填就跟随点播源那份配置里的 lives；填了则用这一份 m3u/txt */
+    /** 手机端「清空」后的真空状态：不再回退到点播源自带的 lives。电视端「跟随」不用这个标记。 */
+    fun liveCleared(ctx: Context): Boolean = prefs(ctx).getBoolean(KEY_LIVE_CLEARED, false)
+
+    /** 不填就跟随点播源那份配置里的 lives；填了则用这一份 m3u/txt；明确清空过则什么都不跟。 */
     fun getLiveUrl(ctx: Context): String {
+        if (liveCleared(ctx)) return ""
         val saved = prefs(ctx).getString(KEY_LIVE_URL, "").orEmpty().trim()
         if (saved.isNotBlank()) return saved
         // 绑定了某个接口时，用该接口 lives 的第一条
@@ -115,6 +120,7 @@ object ConfigRepository {
     }
 
     fun getLiveName(ctx: Context): String {
+        if (liveCleared(ctx)) return ""
         val saved = prefs(ctx).getString(KEY_LIVE_NAME, "").orEmpty().trim()
         if (saved.isNotBlank()) return saved
         liveFromSites(ctx).firstOrNull()?.let { return it.name.ifBlank { labelOf(it.url) } }
@@ -128,7 +134,8 @@ object ConfigRepository {
     fun saveLiveUrl(ctx: Context, url: String, name: String = "") {
         val u = url.trim()
         val n = name.trim().ifBlank { labelOf(u) }
-        prefs(ctx).edit().putString(KEY_LIVE_URL, u).putString(KEY_LIVE_NAME, n).apply()
+        prefs(ctx).edit().putString(KEY_LIVE_URL, u).putString(KEY_LIVE_NAME, n)
+            .putBoolean(KEY_LIVE_CLEARED, false).apply()
     }
 
     /** 回退成「跟随点播源」：手填地址和接口绑定一起清掉 */
@@ -136,7 +143,14 @@ object ConfigRepository {
         prefs(ctx).edit()
             .remove(KEY_LIVE_URL).remove(KEY_LIVE_NAME)
             .remove(KEY_LIVE_FROM).remove(KEY_LIVE_FROM_NAME).remove(KEY_LIVE_FROM_SITES)
+            .putBoolean(KEY_LIVE_CLEARED, false)
             .apply()
+    }
+
+    /** 手机端「清空」：连回退都不要，直播页不跟点播源的 lives。 */
+    fun clearLiveReally(ctx: Context) {
+        clearLiveUrl(ctx)
+        prefs(ctx).edit().putBoolean(KEY_LIVE_CLEARED, true).apply()
     }
 
     // ---------- 直播源绑定接口 ----------
@@ -149,6 +163,7 @@ object ConfigRepository {
             .putString(KEY_LIVE_FROM_NAME, interfaceName.trim())
             .putString(KEY_LIVE_FROM_SITES, arr.toString())
             .remove(KEY_LIVE_URL).remove(KEY_LIVE_NAME)
+            .putBoolean(KEY_LIVE_CLEARED, false)
             .apply()
     }
 
