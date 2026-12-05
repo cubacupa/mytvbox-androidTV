@@ -58,6 +58,11 @@ class MobilePlayerActivity : AppCompatActivity() {
     private var controllerVisible = false
     /** 用户主动唤出过控制条才用长超时；刚进播放页没人要操作，尽快收起 */
     private var controlsTouched = false
+    /** 播放中锁住触摸，防止误触改亮度/音量/进度/切集 */
+    private var locked = false
+    private lateinit var lockBtn: TextView
+    private lateinit var lockShield: View
+    private lateinit var unlockBtn: TextView
     /** 横向拖动起手时的播放位置，整段手势都以它为基准算目标位置 */
     private var seekAnchorPos = C.TIME_UNSET
     private var gen = 0
@@ -103,6 +108,17 @@ class MobilePlayerActivity : AppCompatActivity() {
         handler.removeCallbacks(hideBars)
         handler.postDelayed(hideBars, if (controlsTouched) 6_000L else 2_000L)
     }
+    private val hideUnlock = Runnable { unlockBtn.visibility = View.GONE }
+    /** 锁定后只认单击：滑动、双击都不弹解锁按钮 */
+    private val lockTap = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean = true
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            unlockBtn.visibility = View.VISIBLE
+            handler.removeCallbacks(hideUnlock)
+            handler.postDelayed(hideUnlock, 3_000)
+            return true
+        }
+    })
 
     companion object {
         private const val TAG = "MPlayer"
@@ -161,6 +177,13 @@ class MobilePlayerActivity : AppCompatActivity() {
             setControllerShowTimeoutMs(0)
         }
         root.addView(playerView, FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH))
+        // 锁定层盖在画面上吞掉全部触摸；顶栏和解锁按钮在它上面，仍可点
+        lockShield = View(this).apply {
+            visibility = View.GONE
+            isClickable = true
+            setOnTouchListener { _, ev -> lockTap.onTouchEvent(ev); true }
+        }
+        root.addView(lockShield, FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH))
         // spider 插件也会往控制条里塞「摸鱼弹幕搜索」，注入时文字为空，延后两次检查
         playerView.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
             override fun onChildViewAdded(parent: View?, child: View?) {
@@ -210,6 +233,8 @@ class MobilePlayerActivity : AppCompatActivity() {
                 marginEnd = MUi.dp(this@MobilePlayerActivity, 8)
             }
         })
+        lockBtn = btn("锁定", 12f) { setLocked(true) }
+        topBar.addView(lockBtn)
         prevBtn = btn("上一集", 12f) { startEp(epIdx - 1) }
         nextBtn = btn("下一集", 12f) { startEp(epIdx + 1) }.apply {
             layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply { marginStart = MUi.dp(this@MobilePlayerActivity, 8) }
@@ -246,6 +271,15 @@ class MobilePlayerActivity : AppCompatActivity() {
             indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
         }
         root.addView(spinner, FrameLayout.LayoutParams(MUi.dp(this, 40), MUi.dp(this, 40), Gravity.CENTER))
+
+        unlockBtn = btn("解锁", 15f) { setLocked(false) }.apply {
+            visibility = View.GONE
+            background = androidx.core.content.ContextCompat.getDrawable(
+                this@MobilePlayerActivity, R.drawable.player_hint_bg)
+        }
+        root.addView(unlockBtn, FrameLayout.LayoutParams(MUi.WRAP, MUi.WRAP, Gravity.CENTER).apply {
+            topMargin = MUi.dp(this@MobilePlayerActivity, 80)
+        })
 
         val gesture = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             /** 必须吃下 DOWN，否则事件交给 PlayerView、单击判定不会走到这里 */
@@ -312,8 +346,28 @@ class MobilePlayerActivity : AppCompatActivity() {
         }
 
     private fun setBars(show: Boolean) {
-        if (!isFinishing && show) topBar.visibility = View.VISIBLE
+        if (!isFinishing && show && !locked) topBar.visibility = View.VISIBLE
         else topBar.visibility = View.GONE
+    }
+
+    /** 锁定只吞触摸，不改播放状态；解锁按钮要先点一下画面才出现，避免误碰直接解开 */
+    private fun setLocked(on: Boolean) {
+        locked = on
+        lockBtn.text = if (on) "解锁" else "锁定"
+        lockShield.visibility = if (on) View.VISIBLE else View.GONE
+        unlockBtn.visibility = View.GONE
+        handler.removeCallbacks(hideUnlock)
+        if (on) {
+            playerView.hideController()
+            topBar.visibility = View.GONE
+            gestureHint.visibility = View.GONE
+            showHint("已锁定 · 点画面显示解锁按钮", 4_000)
+        } else {
+            controlsTouched = true
+            playerView.showController()
+            scheduleHide()
+            showHint("已解锁")
+        }
     }
 
     private fun setup(src: Intent) {
@@ -414,8 +468,10 @@ class MobilePlayerActivity : AppCompatActivity() {
             }
         }, 25_000)
         titleView.text = title + epBadge()
-        playerView.showController()
-        scheduleHide()
+        if (locked) playerView.hideController() else {
+            playerView.showController()
+            scheduleHide()
+        }
         for (delay in longArrayOf(300, 1_000, 2_000, 5_000, 10_000)) {
             handler.postDelayed({ if (g == gen) patchStrayTitle() }, delay)
         }
@@ -665,11 +721,11 @@ class MobilePlayerActivity : AppCompatActivity() {
         handler.postDelayed(hideHint, 4_000)
     }
 
-    private fun showHint(s: String) {
+    private fun showHint(s: String, ms: Long = 1_500) {
         hintView.text = s
         hintView.visibility = View.VISIBLE
         handler.removeCallbacks(hideHint)
-        handler.postDelayed(hideHint, 1_500)
+        handler.postDelayed(hideHint, ms)
     }
 
     private fun saveProgress() {

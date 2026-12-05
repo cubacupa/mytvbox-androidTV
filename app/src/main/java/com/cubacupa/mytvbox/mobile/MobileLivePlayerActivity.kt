@@ -36,6 +36,22 @@ class MobileLivePlayerActivity : AppCompatActivity() {
     private var bars = true
     private lateinit var gestures: GestureDetector
     private lateinit var top: LinearLayout
+    /** 锁住触摸，防止躺着看时误碰换台/换线路 */
+    private var locked = false
+    private lateinit var lockBtn: TextView
+    private lateinit var lockShield: View
+    private lateinit var unlockBtn: TextView
+    private val hideUnlock = Runnable { unlockBtn.visibility = View.GONE }
+    /** 锁定后只认单击：滑动不弹解锁按钮 */
+    private val lockTap = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean = true
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            unlockBtn.visibility = View.VISIBLE
+            unlockBtn.removeCallbacks(hideUnlock)
+            unlockBtn.postDelayed(hideUnlock, 3_000)
+            return true
+        }
+    })
     /** 当前频道已经播不通的线路地址，防止错误回调在原地反复重试 */
     private val tried = mutableSetOf<String>()
 
@@ -98,6 +114,13 @@ class MobileLivePlayerActivity : AppCompatActivity() {
             }
         }
         root.addView(touchLayer, FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH))
+        // 锁定层盖在手势层上吞掉全部触摸；解锁按钮在它上面
+        lockShield = View(this).apply {
+            visibility = View.GONE
+            isClickable = true
+            setOnTouchListener { _, ev -> lockTap.onTouchEvent(ev); true }
+        }
+        root.addView(lockShield, FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH))
         top = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -113,6 +136,8 @@ class MobileLivePlayerActivity : AppCompatActivity() {
         top.addView(title)
         top.addView(btn("上一个") { switch(-1) })
         top.addView(btn("下一个") { switch(1) })
+        lockBtn = btn("锁定") { setLocked(true) }
+        top.addView(lockBtn)
         root.addView(top, FrameLayout.LayoutParams(MUi.MATCH, MUi.WRAP, Gravity.TOP))
         hint = TextView(this).apply {
             setTextColor(Color.WHITE); textSize = 15f
@@ -121,6 +146,15 @@ class MobileLivePlayerActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         root.addView(hint, FrameLayout.LayoutParams(MUi.WRAP, MUi.WRAP, Gravity.CENTER))
+        unlockBtn = btn("解锁") { setLocked(false) }.apply {
+            textSize = 15f
+            visibility = View.GONE
+            background = androidx.core.content.ContextCompat.getDrawable(
+                this@MobileLivePlayerActivity, R.drawable.player_hint_bg)
+        }
+        root.addView(unlockBtn, FrameLayout.LayoutParams(MUi.WRAP, MUi.WRAP, Gravity.CENTER).apply {
+            topMargin = MUi.dp(this@MobileLivePlayerActivity, 80)
+        })
         // 顶栏显隐交给 onSingleTapConfirmed：用 click 监听会把「滑动」也判成点击
         setContentView(root)
 
@@ -153,8 +187,20 @@ class MobileLivePlayerActivity : AppCompatActivity() {
     }
 
     private fun toggleBars() {
+        if (locked) return
         bars = !bars
         top.visibility = if (bars) View.VISIBLE else View.GONE
+    }
+
+    /** 锁定只吞触摸，不改播放状态；点画面才出解锁按钮，再点一下才解开 */
+    private fun setLocked(on: Boolean) {
+        locked = on
+        lockShield.visibility = if (on) View.VISIBLE else View.GONE
+        unlockBtn.visibility = View.GONE
+        unlockBtn.removeCallbacks(hideUnlock)
+        bars = !on
+        top.visibility = if (bars) View.VISIBLE else View.GONE
+        showHint(if (on) "已锁定 · 点画面显示解锁按钮" else "已解锁", if (on) 4_000L else 2_000L)
     }
 
     private fun btn(label: String, onClick: () -> Unit): TextView = MUi.text(this, label, 13f, android.R.color.white).apply {
@@ -244,11 +290,11 @@ class MobileLivePlayerActivity : AppCompatActivity() {
         finish()
     }
 
-    private fun showHint(s: String) {
+    private fun showHint(s: String, ms: Long = 2_000) {
         hint.text = s
         hint.visibility = View.VISIBLE
         hint.removeCallbacks(hideHint)
-        hint.postDelayed(hideHint, 2_000)
+        hint.postDelayed(hideHint, ms)
     }
 
     private val hideHint = Runnable { hint.visibility = View.GONE }
