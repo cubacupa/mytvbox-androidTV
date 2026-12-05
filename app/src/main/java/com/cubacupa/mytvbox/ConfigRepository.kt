@@ -341,11 +341,12 @@ object ConfigRepository {
                 BuiltinDefault.build(ctx)
             } else {
                 val req = Request.Builder().url(url).build()
-                client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        return@withContext Result.failure(Exception("接口 HTTP ${resp.code}"))
+                // 先按系统信任库严格校验收；失败再走宽松通道重试一次
+                NetFallback.execute(client, req, "config").use { r ->
+                    if (!r.isSuccessful) {
+                        return@withContext Result.failure(Exception("接口 HTTP ${r.code}"))
                     }
-                    val bytes = resp.body?.bytes()
+                    val bytes = r.body?.bytes()
                         ?: return@withContext Result.failure(Exception("接口返回空"))
                     decodeConfigBody(bytes)
                 }
@@ -368,7 +369,29 @@ object ConfigRepository {
             } else {
                 prefs(ctx).getString(KEY_JSON, "").orEmpty()
             }
-            if (cached.isNotBlank()) Result.success("缓存配置" to cached) else Result.failure(e)
+            if (cached.isNotBlank()) Result.success("缓存配置" to cached)
+            else Result.failure(Exception(friendlyErr(e), e))
         }
+    }
+
+    /**
+     * 把网络异常翻成一句能看懂、又能定位的话。
+     * 界面只留结论，具体类型写日志里。
+     */
+    private fun friendlyErr(e: Throwable): String {
+        var t: Throwable? = e
+        while (t != null) {
+            when (t) {
+                is javax.net.ssl.SSLHandshakeException,
+                is javax.net.ssl.SSLPeerUnverifiedException,
+                is java.security.cert.CertificateException ->
+                    return "证书校验失败（服务器证书本机不认可）"
+                is java.net.UnknownHostException -> return "域名解析失败（DNS 拿不到地址）"
+                is java.net.SocketTimeoutException -> return "连接超时"
+                is java.net.ConnectException -> return "连不上服务器"
+            }
+            t = t.cause
+        }
+        return e.message?.takeIf { it.isNotBlank() } ?: "加载失败"
     }
 }

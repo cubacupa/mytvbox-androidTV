@@ -1,6 +1,8 @@
 package com.cubacupa.mytvbox
 
+import android.app.ActivityManager
 import android.app.Dialog
+import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Rect
@@ -185,7 +187,7 @@ class MainActivity : AppCompatActivity() {
 
         buildNav()
 
-        adapter = VodAdapter { vod -> onVodClick(vod) }
+        adapter = VodAdapter(onClick = { vod -> onVodClick(vod) })
         grid.layoutManager = GridLayoutManager(this, 6)
         grid.addItemDecoration(object : RecyclerView.ItemDecoration() {
             override fun getItemOffsets(
@@ -451,10 +453,22 @@ class MainActivity : AppCompatActivity() {
                 // 附带一个真实站点：试跑时把「初始化 + 真站点首页」都走一遍，
                 // 只崩在真正用站点那一刻的情况也能提前发现
                 val sample = spiderSites.firstOrNull { it.isSpider && it.spiderClass != null }
-                val r = SpiderProbe.load(
-                    this@MainActivity, cfg.spider,
-                    sampleClass = sample?.spiderClass, sampleExt = sample?.ext,
-                )
+                // 2GB 级设备（小米 E55A 这类）扛不住「试跑进程 + 主进程」两套 Init.init：
+                // 系统余量本来只剩几十 MB，试跑进程一被拉起就够把主进程挤到后台甚至杀掉。
+                // 这类机器省掉试跑，直接在主进程加载，失败仍走下面的降级分支。
+                val lowRam = runCatching {
+                    val am = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
+                    am.isLowRamDevice || am.memoryClass < 256
+                }.getOrDefault(false)
+                if (lowRam) status.text = "[$source] 可用站点 ${spiderSites.size} 个；正在加载解析库…"
+                val r = if (lowRam) {
+                    SpiderEngine.load(this@MainActivity, cfg.spider)
+                } else {
+                    SpiderProbe.load(
+                        this@MainActivity, cfg.spider,
+                        sampleClass = sample?.spiderClass, sampleExt = sample?.ext,
+                    )
+                }
                 if (seq != loadSeq) return@launch
                 if (r.isSuccess) {
                     status.text = "jar 已加载 ✓  ${spiderSites.size} 个站点  ·  ${currentSite?.name ?: ""}"

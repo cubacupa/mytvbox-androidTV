@@ -53,7 +53,7 @@ object CmsApi {
                         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
                 )
                 .build()
-            c.newCall(req).execute().use { resp ->
+            NetFallback.execute(c, req, "cms").use { resp ->
                 resp.body?.string().orEmpty()
             }
         } catch (_: Throwable) {

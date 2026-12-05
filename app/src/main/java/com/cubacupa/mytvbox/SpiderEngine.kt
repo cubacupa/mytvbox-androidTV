@@ -161,7 +161,8 @@ object SpiderEngine {
                 mark("开始下载 jar：$url")
                 Log.w(TAG, "jar 不存在或校验不过，下载：$url")
                 val req = Request.Builder().url(url).build()
-                client.newCall(req).execute().use { resp ->
+                // 老电视的证书库验不过新证书链，宽松通道兜一次（见 NetFallback）
+                NetFallback.execute(client, req, "spider").use { resp ->
                     mark("下载响应 HTTP ${resp.code}")
                     if (!resp.isSuccessful) return@withContext Result.failure(Exception("下载失败 HTTP ${resp.code}"))
                     val body = resp.body ?: return@withContext Result.failure(Exception("下载返回空"))
