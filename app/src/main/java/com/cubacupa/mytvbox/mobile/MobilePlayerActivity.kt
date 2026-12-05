@@ -144,6 +144,8 @@ class MobilePlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 播放期间保持亮屏，避免系统超时熄屏；Activity 销毁时窗口自动释放
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
         setup(intent)
     }

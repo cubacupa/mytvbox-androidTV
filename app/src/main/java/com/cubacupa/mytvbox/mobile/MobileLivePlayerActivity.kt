@@ -59,6 +59,8 @@ class MobileLivePlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 播放期间保持亮屏，避免系统超时熄屏；Activity 销毁时窗口自动释放
+        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         stations = parse(intent.getStringExtra("list").orEmpty())
         if (stations.isEmpty()) { finish(); return }
         idx = intent.getIntExtra("idx", 0).coerceIn(0, stations.lastIndex)
