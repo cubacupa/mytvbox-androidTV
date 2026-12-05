@@ -305,12 +305,14 @@ object ConfigRepository {
         if (getLiveFrom(ctx) == url) clearLiveFrom(ctx)
     }
 
-    /** 最近一次成功载入的 spider 地址，Default 里收了 type3 站要靠它下 jar */
+    /** 最近一次成功载入的 spider 地址（已按配置地址补全成绝对地址），Default 收 type3 站要靠它下 jar */
     fun getSpiderSpec(ctx: Context): String = prefs(ctx).getString(KEY_SPIDER, "").orEmpty()
 
-    private fun rememberSpider(ctx: Context, spec: String) {
-        if (spec.isBlank()) return
-        prefs(ctx).edit().putString(KEY_SPIDER, spec).apply()
+    /** 只收绝对地址：相对串离开原配置就拼不出来，存了反而把 Default 带坏 */
+    fun rememberSpiderUrl(ctx: Context, url: String) {
+        val u = url.trim()
+        if (!u.startsWith("http")) return
+        prefs(ctx).edit().putString(KEY_SPIDER, u).apply()
     }
 
     /** 上一次成功载入的配置（不联网）：直播页这类只要 lives 的页面直接读它。
@@ -357,9 +359,11 @@ object ConfigRepository {
             if (cfg.sites.isEmpty() && !builtin) {
                 return@withContext Result.failure(Exception("配置里没有站点"))
             }
-            // 记下这份配置的 spider 地址：Default 里收了 type3 站要靠它下 jar。
-            // 只认真实网络配置，别让 Default 自己拼出来的 spider 反向污染。
-            if (!builtin) cfg.spider?.let { rememberSpider(ctx, it) }
+            // spider 立刻补全成绝对地址记下来（不等 jar 下载成功）：内置接口收了这个站的
+            // type3 站点时全靠它下 jar，记相对串的话内置接口不知道相对谁，会拼不出来
+            if (!builtin) {
+                SpiderEngine.absSpiderUrl(cfg.spider, url)?.let { rememberSpiderUrl(ctx, it) }
+            }
             // Default 每次现场拼装后都回写缓存，避免下次启动先闪一遍旧站
             prefs(ctx).edit().putString(KEY_JSON, json).apply()
             Result.success(url to json)

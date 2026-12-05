@@ -44,7 +44,7 @@ object BuiltinDefault {
         // 收了 spider 站才带 jar 地址：只有 CMS 站时下载 jar 是白等，还拖慢首屏。
         // 内置站都是 type=1 的 CMS，所以这里完全由用户收集的站决定。
         if (allSites.any { it.spiderClass != null }) {
-            ConfigRepository.getSpiderSpec(ctx).takeIf { it.isNotBlank() }?.let {
+            ConfigRepository.getSpiderSpec(ctx).takeIf { it.startsWith("http") }?.let {
                 root.put("spider", it)
             }
         }

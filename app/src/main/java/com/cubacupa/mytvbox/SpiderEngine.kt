@@ -102,13 +102,7 @@ object SpiderEngine {
         if (parts.isEmpty() || parts[0].isEmpty()) return null
         var url = parts[0]
         if (!url.startsWith("http")) {
-            if (baseUrl.isNullOrBlank()) return null
-            url = try {
-                java.net.URI(baseUrl).resolve(url).toString()
-            } catch (e: Throwable) {
-                return null
-            }
-            if (!url.startsWith("http")) return null
+            url = joinRel(baseUrl, url) ?: return null
         }
         var mode: String? = null
         var expectMd5: String? = null
@@ -119,6 +113,37 @@ object SpiderEngine {
         }
         return Triple(url, mode, expectMd5)
     }
+
+    /**
+     * 相对地址补全。这里不能用 URI.resolve：配置走镜像前缀时（如
+     * `https://ghfast.top/https://raw.githubusercontent.com/.../vip2.json`），
+     * resolve 会把它规范化成 `https://ghfast.top/https:/raw...`，少一个斜杠，下载必然 404。
+     * 直接按目录字符串拼接并处理 ./ 与 ../。
+     */
+    private fun joinRel(base: String?, rel: String): String? {
+        if (base.isNullOrBlank() || !base.startsWith("http")) return null
+        val cut = base.lastIndexOf('/')
+        if (cut <= 7) return null
+        val out = StringBuilder(base.substring(0, cut + 1))
+        for (seg in rel.split('/')) {
+            when (seg) {
+                "", "." -> {}
+                ".." -> {
+                    if (out.length < 9) return null
+                    val slash = out.lastIndexOf("/", out.length - 2)
+                    if (slash < 0) return null
+                    out.setLength(slash + 1)
+                }
+                else -> out.append(seg).append('/')
+            }
+        }
+        if (out.isNotEmpty() && out[out.length - 1] == '/') out.setLength(out.length - 1)
+        return out.toString().takeIf { it.startsWith("http") }
+    }
+
+    /** 把 spider 字段补全成绝对下载地址（含 md5 三段式也认）。拼不出来返回 null */
+    fun absSpiderUrl(spec: String?, baseUrl: String?): String? =
+        if (spec.isNullOrBlank()) null else parseSpider(spec, baseUrl)?.first
 
     private fun md5(file: File): String {
         val md = MessageDigest.getInstance("MD5")
@@ -132,17 +157,24 @@ object SpiderEngine {
 
     /** 加载 jar。返回是否成功。可在主线程调用，内部已切 IO。 */
     suspend fun load(ctx: Context, spiderSpec: String?, baseUrl: String? = null): Result<Unit> = withContext(Dispatchers.IO) {
-        if (spiderSpec.isNullOrBlank()) return@withContext Result.failure(Exception("配置里没有 spider 地址"))
-        // 相对 spider 地址（如 ./jar/fan.txt）按当前配置 URL 补全；调用方没传就从 prefs 读
-        val base = baseUrl ?: ConfigRepository.getConfigUrl(ctx)
-        val (url, _, expectMd5) = parseSpider(spiderSpec, base)
-            ?: return@withContext Result.failure(Exception("spider 地址格式不对"))
+        val spec = spiderSpec.orEmpty().trim()
+        // 相对 spider 地址（如 ./jar/vip.jar）按当前配置 URL 补全；调用方没传就从 prefs 读
+        val cfgUrl = baseUrl?.takeIf { it.startsWith("http") } ?: ConfigRepository.getConfigUrl(ctx)
+        val parsed = if (spec.isEmpty()) null else parseSpider(spec, cfgUrl)
+        // 地址缺失或拼不出来也先别报错：本地已经有一份能用的 jar 时照样能起
+        // （内置接口带收集站、老版本只存了相对串，都是这种）
+        val jar = jarFile(ctx)
+        val url: String? = parsed?.first
+        val expectMd5: String? = parsed?.third
+        if (url == null && !jarUsable(jar)) {
+            val why = if (spec.isEmpty()) "配置里没有 spider 地址" else "解析库地址无法定位：$spec"
+            return@withContext Result.failure(Exception(why))
+        }
         try {
-            val jar = jarFile(ctx)
             // 同一份 jar + 同一个地址已经初始化过就直接返回，不重复起本地代理。
             // 切回点播页 / 设置页改了别的东西都会整页 reload，Init.init 每次重跑没必要。
             if (loader != null && initDone) {
-                val sig = "$url|$expectMd5"
+                val sig = "${url ?: "local"}|$expectMd5"
                 val actual = if (jar.exists() && jar.length() > 0) md5(jar) else null
                 if (sig == loadedSignature && actual != null && actual == loadedJarMd5) {
                     Log.i(TAG, "jar 未变，跳过重复 Init.init")
@@ -158,6 +190,10 @@ object SpiderEngine {
                 valid = actual == expectMd5
             }
             if (!valid) {
+                if (url == null) {
+                    mark("没有可下载地址，本地 jar 也不可用")
+                    return@withContext Result.failure(Exception("解析库地址无法定位：$spiderSpec"))
+                }
                 mark("开始下载 jar：$url")
                 Log.w(TAG, "jar 不存在或校验不过，下载：$url")
                 val req = Request.Builder().url(url).build()
@@ -183,6 +219,10 @@ object SpiderEngine {
                     mark("jar 已就位 ${jar.length()} 字节")
                 }
             }
+
+            // jar 到位了就把补全后的绝对地址记下来。内置 Default 拼装收集站时要用它，
+            // 记相对串（./jar/vip.jar）的话它不知道相对谁，会直接拼不出来。
+            url?.let { ConfigRepository.rememberSpiderUrl(ctx, it) }
 
             mark("准备 dex 缓存目录")
             val optimizedDir = File(ctx.cacheDir, "dex_opt").apply { mkdirs() }
@@ -212,7 +252,7 @@ object SpiderEngine {
             initDone = ok
             mark("Init 完成 ok=$ok")
             if (ok) {
-                loadedSignature = "$url|$expectMd5"
+                loadedSignature = "${url ?: "local"}|$expectMd5"
                 loadedJarMd5 = md5(jar)
             }
             spiderCache.clear()
