@@ -31,6 +31,15 @@ if [ -z "${NOTES}" ]; then
     NOTES=$(git log -1 --pretty=%s 2>/dev/null || echo "mytvbox ${TAG}")
 fi
 
+# GPLv3 第 6 条(d)：分发二进制的同一地点要给出取源码的途径，
+# 所以每条发布正文都附上源码仓库，别只在 README 里写。
+SRC_URL="https://github.com/cubacupa/mytvbox-androidTV"
+BODY_TEXT="${NOTES}
+
+---
+
+源码（GPLv3）：${SRC_URL}"
+
 # 0.5 PAT 到期检查：fine-grained token 有有效期，过期后发版会在最后一步 401
 TOKF="${HOME}/.mytvbox-release/token"
 if [ -f "${TOKF}" ]; then
@@ -106,10 +115,10 @@ echo "[4/5] 源码仓库已打 tag ${TAG}"
 echo "[5/5] 上传到 ${REPO}…"
 if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
     gh release create "${TAG}" "${APK}#mytvbox-${TAG}.apk" --repo "${REPO}" \
-        --title "mytvbox ${TAG}" --notes "${NOTES}"
+        --title "mytvbox ${TAG}" --notes "${BODY_TEXT}"
 elif [ -f "${HOME}/.mytvbox-release/token" ]; then
     TOKEN=$(tr -d '\n' < "${HOME}/.mytvbox-release/token")
-    BODY=$(VER="${VER}" NOTES="${NOTES}" python3 -c '
+    BODY=$(VER="${VER}" NOTES="${BODY_TEXT}" python3 -c '
 import json, os
 print(json.dumps({"tag_name": "v" + os.environ["VER"], "name": "mytvbox v" + os.environ["VER"],
                   "body": os.environ["NOTES"], "draft": False, "prerelease": False}))
@@ -140,7 +149,7 @@ else
     {
         echo "# mytvbox 安装包"
         echo
-        echo "只发安装包，不含源码。下载后直接安装，覆盖升级不会丢配置。"
+        echo "本仓库只放安装包，源码在 ${SRC_URL} 。下载后直接安装，覆盖升级不会丢配置。"
         echo
         echo "> 签名已固定，用本页的包覆盖升级即可；若之前装过其它签名的版本，需先卸载。"
         echo
@@ -155,6 +164,10 @@ else
             s=$(du -h "${f}" | cut -f1)
             echo "| ${v} | ${s} | [下载](https://github.com/${REPO}/raw/main/${f}) |"
         done
+        echo
+        echo "## 源码"
+        echo
+        echo "本应用以 GNU GPL v3 发布，完整源码（含构建脚本）：${SRC_URL}"
     } > README.md
     git add -A
     git commit -q -m "mytvbox ${TAG}" || true
