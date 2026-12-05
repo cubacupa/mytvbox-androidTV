@@ -20,8 +20,8 @@ android {
         applicationId = "com.cubacupa.mytvbox"
         minSdk = 23
         targetSdk = 30
-        versionCode = 29
-        versionName = "1.2.15"
+        versionCode = 30
+        versionName = "1.2.16"
     }
 
     signingConfigs {
