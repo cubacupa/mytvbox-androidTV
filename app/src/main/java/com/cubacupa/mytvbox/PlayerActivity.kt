@@ -59,6 +59,9 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var clockView: TextView
     /** 手机没有菜单键，控制条出现时给一个字幕入口 */
     private var subBtn: TextView? = null
+    /** 控制条中间那排的切集按钮（Media3 的 prev/next 因单 MediaItem 被隐藏，自己插两个） */
+    private var prevEpBtn: TextView? = null
+    private var nextEpBtn: TextView? = null
     private val ORANGE = 0xFFFF8A00.toInt()
     private val TEXT_DIM = 0xFFD0D0D0.toInt()
 
@@ -304,8 +307,50 @@ class PlayerActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(104) },
         )
 
+        // 控制条 inflate 完再插切集按钮；Media3 的 prev/next 因单 MediaItem 被隐藏，
+        // 自己插的按钮用不到它的 id，不会被 updateViews 改可见性。
+        playerView.post { injectEpButtons() }
+
         clockTick.run()
         setContentView(root)
+    }
+
+    /** 往控制条中间那排（上一集/快退/播放/快进/下一集）插两个自己的切集按钮 */
+    private fun injectEpButtons() {
+        val center = playerView.findViewById<ViewGroup>(androidx.media3.ui.R.id.exo_center_controls) ?: return
+        if (prevEpBtn != null) return
+        fun make(label: String, delta: Int): TextView = TextView(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            isFocusable = true
+            isClickable = true
+            background = epButtonBg()
+            setOnClickListener { startEp(epIdx + delta) }
+        }
+        prevEpBtn = make("上一集", -1).also { center.addView(it, 0) }
+        nextEpBtn = make("下一集", 1).also { center.addView(it) }
+        updateEpButtons()
+    }
+
+    /** 焦点亮橙色、平时半透明黑，电视遥控看得清 */
+    private fun epButtonBg(): android.graphics.drawable.Drawable {
+        fun round(color: Int) = android.graphics.drawable.GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(8).toFloat()
+        }
+        return android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), round(0xE6FF8A00.toInt()))
+            addState(intArrayOf(), round(0x66000000))
+        }
+    }
+
+    private fun updateEpButtons() {
+        val show = eps.size > 1
+        prevEpBtn?.visibility = if (show) View.VISIBLE else View.GONE
+        nextEpBtn?.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     private fun overlayLabel(text: String): TextView = TextView(this).apply {
@@ -685,6 +730,7 @@ class PlayerActivity : AppCompatActivity() {
             runCatching { JSONArray(json).let { a -> (0 until a.length()).map { a.optString(it) } } }
                 .getOrDefault(emptyList())
         }
+        updateEpButtons()
         headers = emptyMap()
         val hk = src.getStringArrayExtra(EXTRA_HK)
         val hv = src.getStringArrayExtra(EXTRA_HV)
