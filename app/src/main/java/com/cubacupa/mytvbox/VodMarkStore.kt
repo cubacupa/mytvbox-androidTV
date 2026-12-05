@@ -12,6 +12,8 @@ data class VodMark(
     val at: Long = 0L,
     /** 详情页写历史时带上「集名 · 线路名」，记录页直接显示 */
     val remarks: String = "",
+    /** 写入时这份记录用的接口名，换源后提示里能看出该回哪个接口 */
+    val configName: String = "",
 ) {
     val id: String get() = "$siteKey\u0000${vod.id}"
 }
@@ -42,7 +44,7 @@ object VodMarkStore {
         val list = favs(ctx).toMutableList()
         val on = list.none { it.id == mark.id }
         if (on) {
-            list.add(0, mark.copy(at = System.currentTimeMillis()))
+            list.add(0, mark.withConfig(ctx))
             while (list.size > FAV_MAX) list.removeAt(list.size - 1)
         } else {
             list.removeAll { it.id == mark.id }
@@ -57,10 +59,16 @@ object VodMarkStore {
 
     fun addHistory(ctx: Context, mark: VodMark) {
         val list = history(ctx).filterNot { it.id == mark.id }.toMutableList()
-        list.add(0, mark.copy(at = System.currentTimeMillis()))
+        list.add(0, mark.withConfig(ctx))
         while (list.size > HISTORY_MAX) list.removeAt(list.size - 1)
         write(ctx, KEY_HISTORY, list)
     }
+
+    /** 写入时记下当前接口名；旧记录本来就没有，读到空就维持空 */
+    private fun VodMark.withConfig(ctx: Context): VodMark = copy(
+        at = System.currentTimeMillis(),
+        configName = configName.ifBlank { ConfigRepository.getConfigName(ctx) },
+    )
 
     /**
      * 详情页两个静默补丁：升级前的历史没有分类名 / 海报换成新图床成了死链。
@@ -117,6 +125,7 @@ object VodMarkStore {
             .put("siteName", m.siteName)
             .put("at", m.at)
             .put("remarks", m.remarks)
+            .put("configName", m.configName)
             .put(
                 "vod",
                 JSONObject()
@@ -159,6 +168,7 @@ object VodMarkStore {
             siteName = o.optString("siteName"),
             at = o.optLong("at"),
             remarks = o.optString("remarks"),
+            configName = o.optString("configName"),
             vod = Vod(
                 id = id,
                 tid = vo.optString("tid"),

@@ -91,7 +91,8 @@ class MobileMarkActivity : AppCompatActivity() {
         val site = com.cubacupa.mytvbox.ConfigRepository.cachedConfig(this)?.sites
             ?.firstOrNull { it.key == mark.siteKey }
         if (site == null) {
-            android.widget.Toast.makeText(this, "这个站点已经不在配置里", android.widget.Toast.LENGTH_SHORT).show()
+            val from = mark.configName.ifBlank { "未知接口" }
+            android.widget.Toast.makeText(this, "这条记录来自「$from」，当前配置里没有它的站点", android.widget.Toast.LENGTH_SHORT).show()
             return
         }
         MobileDetailActivity.open(this, site, mark.vod, null)

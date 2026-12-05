@@ -73,10 +73,10 @@ class VodMarkActivity : AppCompatActivity() {
         NavBar.build(this, navBar, if (isHistory) NavBar.HISTORY else NavBar.FAV)
         title.text = if (isHistory) "记录" else "收藏"
 
-        adapter = VodAdapter { v ->
+        adapter = VodAdapter(onClick = { v ->
             // 同一部片可能来自不同站点，按 Vod 引用找回对应记录
             shown.firstOrNull { it.vod === v }?.let { openDetail(it) }
-        }
+        })
         grid.layoutManager = GridLayoutManager(this, 6)
         grid.adapter = adapter
         grid.addItemDecoration(object : RecyclerView.ItemDecoration() {
@@ -201,7 +201,8 @@ class VodMarkActivity : AppCompatActivity() {
         val site = cfg?.sites?.firstOrNull { it.key == mark.siteKey }
             ?: KazumiApi.sites(this).firstOrNull { it.key == mark.siteKey }
         if (site == null) {
-            Toast.makeText(this, "这条记录里的站点已不在配置中", Toast.LENGTH_SHORT).show()
+            val from = mark.configName.ifBlank { "未知接口" }
+            Toast.makeText(this, "这条记录来自「$from」，当前配置里没有它的站点", Toast.LENGTH_SHORT).show()
             return
         }
         DetailActivity.open(this, cfg, site, mark.vod)
