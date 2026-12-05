@@ -163,28 +163,28 @@ class PlayLauncher(
                     val note = NetDiskResolver.lastTip
                     if (note.isNotBlank()) Toast.makeText(activity, note, Toast.LENGTH_LONG).show()
                 } else if (parse != "1" && PlayerEngine.looksDirect(finalUrl)) {
-                    // 探测：源站常按 UA 区分，okhttp 的 UA 有时直接吃回错误页
-                    val chk = probe(finalUrl, headers)
-                    kind = chk.kind
-                    val noRange = withTimeoutOrNull(10_000) {
-                        withContext(Dispatchers.IO) { StreamProbe.check(finalUrl, headers, withRange = false) }
-                    }
-                    Trace.i("play", "probe1 ${chk.head} | noRange=${noRange?.head}")
-                    if (chk.kind !in STREAM_KINDS) {
-                        val alt = headers.filterKeys { !it.equals("User-Agent", true) } +
-                            ("User-Agent" to PlayerEngine.UA)
-                        val chk2 = probe(finalUrl, alt)
-                        Trace.i("play", "probe2(ua) ${chk2.head}")
-                        if (chk2.kind in STREAM_KINDS) { headers = alt; kind = chk2.kind }
-                        else if (chk.kind == "HTML" || chk2.kind == "HTML") {
-                            onStatus("解析播放地址…")
-                            val sniffed = withTimeoutOrNull(70_000) {
-                                SniffActivity.sniff(activity, finalUrl, headers)
-                            }
-                            if (sniffed != null) {
-                                finalUrl = sniffed.url
-                                headers = headers + sniffed.headers
-                            }
+                    // 带签名参数的 CDN 直链（x-signature / auth_key / expires 等）：
+                    // 探测用的裸 UA 过不了防盗链，最多白等 30 秒；播放器带原请求头能直接播。
+                    val signed = Regex(
+                        "[?&](?:x-signature|signature|auth_key|authkey|token|expires|sign)=",
+                        RegexOption.IGNORE_CASE,
+                    ).containsMatchIn(finalUrl)
+                    if (signed) {
+                        Trace.i("play", "签名直链，跳过探测直接起播")
+                    } else {
+                        // 探测：源站常按 UA 区分，okhttp 的 UA 有时直接吃回错误页
+                        val chk = probe(finalUrl, headers)
+                        kind = chk.kind
+                        val noRange = withTimeoutOrNull(10_000) {
+                            withContext(Dispatchers.IO) { StreamProbe.check(finalUrl, headers, withRange = false) }
+                        }
+                        Trace.i("play", "probe1 ${chk.head} | noRange=${noRange?.head}")
+                        if (chk.kind !in STREAM_KINDS) {
+                            val alt = headers.filterKeys { !it.equals("User-Agent", true) } +
+                                ("User-Agent" to PlayerEngine.UA)
+                            val chk2 = probe(finalUrl, alt)
+                            Trace.i("play", "probe2(ua) ${chk2.head}")
+                            if (chk2.kind in STREAM_KINDS) { headers = alt; kind = chk2.kind }
                         }
                     }
                 } else {

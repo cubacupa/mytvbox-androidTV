@@ -107,6 +107,12 @@ object PlayerEngine {
         val s = u.lowercase()
         val path = s.substringBefore('?')
         if (DIRECT_SUFFIXES.any { path.endsWith(it) }) return true
+        // 签名 CDN 的 path 常不带扩展名，把真实文件名放 query 里
+        // （……/oIIreA…?x-signature=…&name=bgm.mp4）。这类也是直链，
+        // 误判成网页会白屏等嗅探，而视频本来能直接播。
+        val named = Regex("[?&](?:name|filename|file_name|fn)=([^&#]+)")
+            .find(s)?.groupValues?.get(1).orEmpty()
+        if (named.isNotBlank() && DIRECT_SUFFIXES.any { named.endsWith(it) }) return true
         return s.contains(".m3u8?") || s.contains("/m3u8/") || s.contains("getm3u8")
     }
 
