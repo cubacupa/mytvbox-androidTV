@@ -53,7 +53,11 @@ class MobileHomeActivity : AppCompatActivity() {
         if (now != themeMode) {
             themeMode = now
             recreate()
+            return
         }
+        // 从设置页退回来不一定经过切 Tab（比如直接从点播页点进设置），
+        // 这里补一次自查：接口地址、站点清单、收藏数量变了的话，当前页自己会重载
+        (views[current] as? MobileTabLifecycle)?.onShow()
     }
 
     private fun buildTabBar(): LinearLayout = LinearLayout(this).apply {

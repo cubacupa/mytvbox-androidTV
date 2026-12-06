@@ -67,6 +67,8 @@ class MainActivity : AppCompatActivity() {
     private val emptyCats = mutableSetOf<String>()
     /** 分类返回空时重拉同一分类的间隔；重拉本身未必有用，超过这点等待就该换招 */
     private val retryDelays = longArrayOf(1_200L, 2_000L)
+    /** 单次分类请求磨到这个耗时还是空，就判定为源站没响应（插件内部超时 8~10 秒） */
+    private val slowEmptyMs = 8_000L
     /**
      * 首屏第一个分类拿到空白时，自动重跑一次首页。
      * 实测：重启后第一次 home 刚回来时分类接口返回空，用户手点一次站点（等于重跑 home）立刻正常，
@@ -1039,12 +1041,19 @@ class MainActivity : AppCompatActivity() {
         catJob?.cancel()
         catJob = lifecycleScope.launch {
             try {
+                val t0 = System.currentTimeMillis()
                 var res = fetchCategoryPage(site, c)
+                val cost0 = System.currentTimeMillis() - t0
+                Trace.i("cat", "${site.key} ${c.id}/${c.name} ${cost0}ms n=${res.videos.size} total=${res.total} msg=${res.msg}")
+                // 「慢空」：一次就磨掉 8 秒还返回 0 条，说明源站根本没响应。
+                // 这时候再重试、垫兄弟、换候选、重跑首页，只是把等待叠到一分钟，一次就收。
+                val slowEmpty = res.videos.isEmpty() && cost0 >= slowEmptyMs
                 // 刚开机 / 刚换接口时解析库的本地代理、站点令牌都还没热，首次请求常返回空列表。
                 // 按总预算重拉（最多 5 次、累计约 17 秒），确认为空的分类记下来，下次不再干等。
                 val emptyKey = catKey(site, c)
+                if (slowEmpty) emptyCats += emptyKey
                 var tries = 0
-                while (idx == 0 && res.videos.isEmpty() && emptyKey !in emptyCats &&
+                while (!slowEmpty && idx == 0 && res.videos.isEmpty() && emptyKey !in emptyCats &&
                     tries < retryDelays.size
                 ) {
                     status.text = "【${site.name}】${c.name} 载入中… 第 ${tries + 2} 次尝试"
@@ -1056,7 +1065,7 @@ class MainActivity : AppCompatActivity() {
                 if (seq != fetchSeq) return@launch
                 // 现象：首分类连续为空，但先点别的分类（成功一次）再切回来就有了。
                 // 说明站点要「成功过一次其它分类」之后才给数据，这里照这个顺序垫一次再回头拉。
-                if (idx == 0 && res.videos.isEmpty() && candidates.size > 1) {
+                if (idx == 0 && res.videos.isEmpty() && candidates.size > 1 && !slowEmpty) {
                     val pad = candidates[1]
                     runCatching { fetchCategoryPage(site, pad) }
                     if (seq != fetchSeq) return@launch
@@ -1066,7 +1075,7 @@ class MainActivity : AppCompatActivity() {
                 if (seq != fetchSeq) return@launch
                 if (idx == 0 && res.videos.isEmpty()) emptyCats += emptyKey
                 DoubanStore.warm(res.videos)
-                if (res.videos.isEmpty() && idx + 1 < candidates.size) {
+                if (res.videos.isEmpty() && idx + 1 < candidates.size && !slowEmpty) {
                     loadFirstCandidate(cat, candidates, idx + 1, fromHome)
                     return@launch
                 }
@@ -1085,6 +1094,7 @@ class MainActivity : AppCompatActivity() {
                 val same = sig.isNotBlank() && sig == prevSig
                 lastSig = sig
                 status.text = when {
+                    slowEmpty -> "【${site.name} / ${c.name}】站点没有响应，稍后再试"
                     same -> "这个站的分类接口没真筛：换了分类，返回的还是同一批影片"
                     catTotal > 0 -> "【${site.name} / ${c.name}】共 $catTotal 部 · 第 $curPage/$pageCount 页"
                     res.msg.isNotBlank() -> "【${site.name} / ${c.name}】${res.msg}"

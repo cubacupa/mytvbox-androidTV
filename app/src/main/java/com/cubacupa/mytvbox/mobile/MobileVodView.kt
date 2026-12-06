@@ -49,6 +49,8 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
     private val emptyCats = mutableSetOf<String>()
     /** 分类返回空时重拉同一分类的间隔；重拉本身未必有用，超过这点等待就该换招 */
     private val retryDelays = longArrayOf(1_200L, 2_000L)
+    /** 单次分类请求磨到这个耗时还是空，就判定为源站没响应（插件内部超时 8~10 秒） */
+    private val slowEmptyMs = 8_000L
     /**
      * 首屏第一个分类拿到空白时，自动重跑一次首页。
      * 实测：重启后第一次 home 刚回来时分类接口返回空，用户手点一次站点（等于重跑 home）立刻正常。
@@ -233,6 +235,8 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
     override fun onShow() {
         // 设置页可能刚删/收过站点：接口地址或站点清单变了就整页重载
         val now = siteSignature()
+        // 首轮加载还没落地（siteSig 还是空的），别在这里再排一次重复加载
+        if (siteSig.isEmpty()) return
         if (now != siteSig) {
             siteSig = now
             repo.load()
@@ -512,10 +516,15 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                 val key = catKey(site, cat)
                 val t0 = System.currentTimeMillis()
                 var r = repo.category(site, cat.id, 1, filterValues.toMap())
-                Trace.i("cat", "${site.key} ${cat.id}/${cat.name} ${System.currentTimeMillis() - t0}ms n=${r.videos.size} total=${r.total} msg=${r.msg}")
+                val cost0 = System.currentTimeMillis() - t0
+                Trace.i("cat", "${site.key} ${cat.id}/${cat.name} ${cost0}ms n=${r.videos.size} total=${r.total} msg=${r.msg}")
+                // 「慢空」：一次就磨掉 8 秒还返回 0 条，说明源站根本没响应。
+                // 这时候再重试、垫分类、重跑首页，只是把等待叠到一分钟，一次就收。
+                val slowEmpty = r.videos.isEmpty() && cost0 >= slowEmptyMs
+                if (slowEmpty) emptyCats += key
                 // 首次空结果可能只是站点状态没就绪；重拉一两次，仍空就该换招，别让用户干等
                 var tries = 0
-                while (r.videos.isEmpty() && key !in emptyCats && tries < retryDelays.size) {
+                while (!slowEmpty && r.videos.isEmpty() && key !in emptyCats && tries < retryDelays.size) {
                     statusView.text = "【${cat.name}】载入中… 第 ${tries + 2} 次尝试"
                     delay(retryDelays[tries])
                     if (my != fetchSeq) return@launch
@@ -527,7 +536,7 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                 if (my != fetchSeq) return@launch
                 // 现象：首分类连续为空，但先点别的分类（成功一次）再切回来就有了。
                 // 站点要「成功过一次其它分类」之后才给数据，这里照这个顺序垫一次再回头拉。
-                if (r.videos.isEmpty()) {
+                if (r.videos.isEmpty() && !slowEmpty) {
                     val pad = cats.firstOrNull { it.id != cat.id }
                     if (pad != null) {
                         runCatching { repo.category(site, pad.id, 1, filterValues.toMap()) }
@@ -538,7 +547,7 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                 }
                 if (r.videos.isEmpty()) emptyCats += key
                 // 首屏第一次就没内容：重跑一次首页（等价于用户手点一次站点），比反复重拉同一分类有效
-                if (r.videos.isEmpty() && fromHome && !homeReloaded) {
+                if (r.videos.isEmpty() && fromHome && !homeReloaded && !slowEmpty) {
                     homeReloaded = true
                     Trace.i("cat", "首屏分类全空（${cat.id}/${cat.name}），重跑一次首页")
                     loadHome()
@@ -554,6 +563,7 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                 pageCount = if (useHome) 1 else r.pageCount.coerceAtLeast(page)
                 openEnded = !useHome && r.openEnded
                 statusView.text = when {
+                    slowEmpty -> "【${cat.name}】站点没有响应，稍后再试"
                     useHome -> "【${cat.name}】暂无内容，先看首页推荐"
                     r.videos.isEmpty() -> "【${cat.name}】${r.msg.ifBlank { "这个分类没有内容" }}"
                     r.total > 0 -> "【${cat.name}】共 ${r.total} 部"
