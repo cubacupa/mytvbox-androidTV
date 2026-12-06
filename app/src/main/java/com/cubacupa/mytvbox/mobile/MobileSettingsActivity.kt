@@ -412,9 +412,20 @@ class MobileSettingsActivity : AppCompatActivity() {
                 }
             }
         })
+        row.addView(ghost("跟随点播源") { followLive() })
         row.addView(ghost("清空", danger = true) { clearLive() })
         box.addView(row)
         body.addView(box)
+    }
+
+    /** 回到「跟随点播源」：手填地址和接口绑定一起清掉，直播页用点播配置里的 lives */
+    private fun followLive() {
+        ConfigRepository.clearLiveUrl(this)
+        liveName.setText(ConfigRepository.getLiveName(this))
+        liveUrl.setText(ConfigRepository.getLiveUrl(this))
+        liveStatus.text = liveStatusText()
+        refreshSummaries()
+        Toast.makeText(this, "已跟随点播源", Toast.LENGTH_SHORT).show()
     }
 
     /** 清空就是真空：地址、源名、绑定、跟随回退一起清掉，不再自动填入点播源的直播源 */

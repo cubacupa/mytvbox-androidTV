@@ -364,7 +364,7 @@ class MobileDetailActivity : AppCompatActivity() {
             // 搜的时候已经展开过目录的，直接用，不再等第二次网络
             val d = hit.detail ?: try {
                 hit.site.spiderClass?.let { withTimeoutOrNull(15_000) {
-                    SpiderEngine.detailFor(it, hit.site.ext, hit.vod)
+                    SpiderEngine.detailFor(it, hit.site.ext, hit.vod, jar = hit.site.jar)
                 } }
             } catch (e: Throwable) {
                 null
@@ -557,6 +557,8 @@ class MobileDetailActivity : AppCompatActivity() {
         val names = EpNames.of(line)
         val epName = names.getOrNull(i) ?: EpNames.FEATURE
         val movie = EpNames.isMovie(line)
+        // 解析期间这颗按钮承担不了播放，文字直接改成当前状态，别让用户以为没点上
+        playBtn.text = if (PlayLauncher.isNetDiskUrl(url)) "网盘解析中…" else "解析中…"
         val progId = PlayProgress.makeId(s.key, v.id, line.flag, epName)
         launcher.play(
             owner = s, flag = line.flag, directUrl = url,
@@ -570,6 +572,8 @@ class MobileDetailActivity : AppCompatActivity() {
             nameBase = v.name,
             mobile = true,
             onResult = { ok ->
+                // 解析结束（成功进播放页 / 失败留在此页）都把按钮还原
+                updatePlayBtn()
                 if (ok) {
                     val remark = if (epName == EpNames.FEATURE) line.flag else "$epName · ${line.flag}"
                     VodMarkStore.addHistory(this, VodMark(s.key, s.name, v, remarks = remark))

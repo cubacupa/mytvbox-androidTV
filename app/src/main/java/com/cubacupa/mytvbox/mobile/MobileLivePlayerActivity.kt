@@ -42,16 +42,22 @@ class MobileLivePlayerActivity : AppCompatActivity() {
     private lateinit var lockShield: View
     private lateinit var unlockBtn: TextView
     private val hideUnlock = Runnable { unlockBtn.visibility = View.GONE }
-    /** 锁定后只认单击：滑动不弹解锁按钮 */
-    private val lockTap = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean = true
-        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-            unlockBtn.visibility = View.VISIBLE
-            unlockBtn.removeCallbacks(hideUnlock)
-            unlockBtn.postDelayed(hideUnlock, 3_000)
-            return true
-        }
-    })
+    /**
+     * 锁定后只认单击：滑动不弹解锁按钮。
+     * 必须 lazy：GestureDetector 构造时读 ViewConfiguration→getResources()，
+     * 字段初始化早于 attachBaseContext，直接写 `= GestureDetector(this,…)` 会 NPE。
+     */
+    private val lockTap by lazy {
+        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                unlockBtn.visibility = View.VISIBLE
+                unlockBtn.removeCallbacks(hideUnlock)
+                unlockBtn.postDelayed(hideUnlock, 3_000)
+                return true
+            }
+        })
+    }
     /** 当前频道已经播不通的线路地址，防止错误回调在原地反复重试 */
     private val tried = mutableSetOf<String>()
 
