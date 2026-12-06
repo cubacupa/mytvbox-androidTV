@@ -36,6 +36,7 @@ import kotlinx.coroutines.launch
 class MainActivity : AppCompatActivity() {
 
     private lateinit var status: TextView
+    private lateinit var loadingView: TextView
     /** 解析库故障提示只弹一次，别每次返回首页都盖一层 */
     private var engineWarned = false
     private lateinit var siteBtn: TextView
@@ -60,6 +61,18 @@ class MainActivity : AppCompatActivity() {
     /** 当前选中的一级分类（null = 无二级分类的站） */
     private var currentTop: Category? = null
     private var currentTopView: TextView? = null
+    /** 首页推荐位的片子：分类全空时拿来兜底，别给用户一块空屏 */
+    private var homeVideos: List<Vod> = emptyList()
+    /** 已确认过是空的分类（站 key|分类 id|筛选）：下次直接走兜底，不再干等十几秒 */
+    private val emptyCats = mutableSetOf<String>()
+    /** 分类返回空时重拉同一分类的间隔；重拉本身未必有用，超过这点等待就该换招 */
+    private val retryDelays = longArrayOf(1_200L, 2_000L)
+    /**
+     * 首屏第一个分类拿到空白时，自动重跑一次首页。
+     * 实测：重启后第一次 home 刚回来时分类接口返回空，用户手点一次站点（等于重跑 home）立刻正常，
+     * 而反复重拉同一分类十几次都是空——问题在 home 之后的站点状态，不在等待时间。
+     */
+    private var homeReloaded = false
 
     /** tid -> 二级筛选项（年份/地区/语言…） */
     private var filtersByTid: Map<String, List<FilterGroup>> = emptyMap()
@@ -183,6 +196,7 @@ class MainActivity : AppCompatActivity() {
         topRow = findViewById(R.id.topRow)
         categoryRow = findViewById(R.id.categoryRow)
         grid = findViewById(R.id.grid)
+        loadingView = findViewById(R.id.loadingView)
         navBar = findViewById(R.id.navBar)
 
         buildNav()
@@ -327,6 +341,7 @@ class MainActivity : AppCompatActivity() {
             if (s.key == currentKey) return@setOnDismissListener
             loadSeq++
             fetchSeq++
+            homeReloaded = false
             currentSite = s
             currentCategory = null
             currentCatView = null
@@ -478,7 +493,7 @@ class MainActivity : AppCompatActivity() {
                         val t0 = System.currentTimeMillis()
                         val sb = StringBuilder()
                         try {
-                            val list = site?.spiderClass?.let { SpiderEngine.search(it, q, site.ext) }.orEmpty()
+                            val list = site?.spiderClass?.let { SpiderEngine.search(it, q, site.ext, jar = site.jar) }.orEmpty()
                             sb.append("one $key $q ${System.currentTimeMillis() - t0}ms count=${list.size}\n")
                             list.take(8).forEach { sb.append(it.name).append(" | ").append(it.id).append("\n") }
                         } catch (e: Throwable) {
@@ -566,8 +581,32 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * 切站点：先把上一站的分类、海报、筛选全撤掉，只留「载入中」。
+     * 原来是等结果回来才清，用户点了像没反应；失败时错误文案还会压在旧海报上。
+     */
+    private fun clearForSwitch() {
+        rawItems = emptyList()
+        grid.scrollToPosition(0)
+        adapter.clear()
+        categoryRow.removeAllViews()
+        topRow.removeAllViews()
+        topRowScroll.visibility = View.GONE
+        lastCats = emptyList()
+        homeVideos = emptyList()
+        emptyCats.clear()
+        currentCategory = null
+        currentCatView = null
+        currentTop = null
+        currentTopView = null
+        filterValues.clear()
+        updateFilterBtn()
+        loadingView.visibility = View.VISIBLE
+    }
+
     private fun loadHome(seq: Int = loadSeq) {
         val site = currentSite ?: return
+        clearForSwitch()
         if (KazumiApi.isKazumi(site)) {
             loadKazumiHome(site, seq)
             return
@@ -576,16 +615,26 @@ class MainActivity : AppCompatActivity() {
             loadCmsHome(site, seq)
             return
         }
-        val clazz = site.spiderClass ?: return
-        status.text = "【${site.name}】加载首页…"
+        val clazz = site.spiderClass ?: run {
+            loadingView.visibility = View.GONE
+            return
+        }
+        status.text = "【${site.name}】载入中…"
+        var handed = false
         lifecycleScope.launch {
             try {
-                val r = SpiderEngine.home(clazz, site.ext)
+                val r = SpiderEngine.home(clazz, site.ext, site.jar)
                 if (seq != loadSeq) return@launch
+                Trace.i(
+                    "cat",
+                    "home ${site.key} cats=${r.categories.size} vids=${r.videos.size} " +
+                        r.categories.take(8).joinToString(" | ") { "${it.id}/${it.name}/p=${it.parentId}" },
+                )
                 filtersByTid = r.filters
                 filterValues.clear()
                 val firstCat = renderCategories(r.categories)
                 updateFilterBtn()
+                homeVideos = r.videos
                 setItems(r.videos)
                 curPage = 1
                 pageCount = 1
@@ -595,7 +644,9 @@ class MainActivity : AppCompatActivity() {
                 // （站点常把「电影」这种空容器放在第一个，点进去 0 条）
                 if (firstCat != null) {
                     (categoryRow.getChildAt(0) as? TextView)?.let { selectCategory(it, firstCat) }
-                    loadFirst(firstCat)
+                    // 转给分类请求接手，转圈由它关，这里别抢着关
+                    handed = true
+                    loadFirst(firstCat, fromHome = true)
                 } else {
                     status.text = "【${site.name}】首页：${r.videos.size} 部"
                 }
@@ -606,6 +657,8 @@ class MainActivity : AppCompatActivity() {
                 if (seq != loadSeq) return@launch
                 status.text = "首页失败：${e.message}"
                 Log.e("MainActivity", "home failed", e)
+            } finally {
+                if (seq == loadSeq && !handed) loadingView.visibility = View.GONE
             }
         }
     }
@@ -619,7 +672,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadKazumiHome(site: Site, seq: Int = loadSeq) {
-        status.text = "【${site.name}】加载首页…"
+        status.text = "【${site.name}】载入中…"
+        var handed = false
         lifecycleScope.launch {
             try {
                 val r = KazumiApi.home(site)
@@ -627,8 +681,8 @@ class MainActivity : AppCompatActivity() {
                 filtersByTid = emptyMap()
                 filterValues.clear()
                 updateFilterBtn()
-                setItems(emptyList())
                 val firstCat = renderCategories(r.categories)
+                homeVideos = r.videos
                 curPage = 1
                 pageCount = 1
                 catOpenEnded = false
@@ -636,7 +690,8 @@ class MainActivity : AppCompatActivity() {
                 catTotal = 0
                 if (firstCat != null) {
                     (categoryRow.getChildAt(0) as? TextView)?.let { selectCategory(it, firstCat) }
-                    loadFirst(firstCat)
+                    handed = true
+                    loadFirst(firstCat, fromHome = true)
                 } else {
                     status.text = "【${site.name}】这条规则没有可用分类"
                     setItems(r.videos)
@@ -647,13 +702,16 @@ class MainActivity : AppCompatActivity() {
                 if (seq != loadSeq) return@launch
                 status.text = "首页失败：${e.message}"
                 Log.e("MainActivity", "kazumi home failed", e)
+            } finally {
+                if (seq == loadSeq && !handed) loadingView.visibility = View.GONE
             }
         }
     }
 
     /** Default 里的 macCMS 内置站：先出分类，列表交给第一个分类请求 */
     private fun loadCmsHome(site: Site, seq: Int = loadSeq) {
-        status.text = "【${site.name}】加载首页…"
+        status.text = "【${site.name}】载入中…"
+        var handed = false
         lifecycleScope.launch {
             try {
                 val r = CmsApi.home(site)
@@ -661,8 +719,8 @@ class MainActivity : AppCompatActivity() {
                 filtersByTid = emptyMap()
                 filterValues.clear()
                 updateFilterBtn()
-                setItems(emptyList())
                 val firstCat = renderCategories(r.categories)
+                homeVideos = r.videos
                 curPage = 1
                 pageCount = 1
                 catOpenEnded = false
@@ -670,7 +728,8 @@ class MainActivity : AppCompatActivity() {
                 catTotal = 0
                 if (firstCat != null) {
                     (categoryRow.getChildAt(0) as? TextView)?.let { selectCategory(it, firstCat) }
-                    loadFirst(firstCat)
+                    handed = true
+                    loadFirst(firstCat, fromHome = true)
                 } else {
                     status.text = "【${site.name}】没有可用分类，检查接口地址"
                     setItems(r.videos)
@@ -681,6 +740,8 @@ class MainActivity : AppCompatActivity() {
                 if (seq != loadSeq) return@launch
                 status.text = "首页失败：${e.message}"
                 Log.e("MainActivity", "cms home failed", e)
+            } finally {
+                if (seq == loadSeq && !handed) loadingView.visibility = View.GONE
             }
         }
     }
@@ -882,14 +943,47 @@ class MainActivity : AppCompatActivity() {
     /** 前 3 个 id 拼指纹：换分类却返回同一批片，明确提示站点没真筛 */
     private fun sigOf(list: List<Vod>): String = list.take(3).joinToString("|") { it.id }
 
+    /** 分类身份：同一站、同一分类、同一组筛选才复用「已确认为空」的判断 */
+    private fun catKey(site: Site, c: Category): String =
+        site.key + "|" + c.id + "|" +
+            filterValues.toSortedMap().entries.joinToString(",") { "${it.key}=${it.value}" }
+
+    /** 分类第一页：三个数据源统一入口（spider jar / Kazumi 规则 / macCMS） */
+    private suspend fun fetchCategoryPage(site: Site, c: Category): SpiderEngine.CategoryPage {
+        val t0 = System.currentTimeMillis()
+        return try {
+            val r = when {
+                KazumiApi.isKazumi(site) -> KazumiApi.categoryPage(site, c.id, 1)
+                CmsApi.isCms(site) -> CmsApi.categoryPage(site, c.id, 1)
+                else -> SpiderEngine.categoryPage(
+                    site.spiderClass ?: error("站点没有解析类"),
+                    c.id,
+                    "1",
+                    site.ext,
+                    filterValues.toMap(),
+                    site.jar,
+                )
+            }
+            Trace.i(
+                "cat",
+                "${site.key} ${c.id}/${c.name} ${System.currentTimeMillis() - t0}ms " +
+                    "n=${r.videos.size} total=${r.total} page=${r.page}/${r.pageCount} msg=${r.msg}",
+            )
+            r
+        } catch (e: Throwable) {
+            Trace.i("cat", "${site.key} ${c.id}/${c.name} ${System.currentTimeMillis() - t0}ms ERR ${e.message}")
+            throw e
+        }
+    }
+
     /**
      * 首次进入一个分类：先直接拉，空了就在同一一级的兄弟分类里最多再试 2 个。
      * 不跨一级——否则高亮的父分类和实际内容对不上。规则站不走兜底（抓网页太慢）。
      */
-    private fun loadFirst(cat: Category) {
+    private fun loadFirst(cat: Category, fromHome: Boolean = false) {
         // 规则站不试空分类兜底：网页抓取太慢，空就提示去搜索
         if (KazumiApi.isKazumi(currentSite)) {
-            loadFirstCandidate(cat, listOf(cat), 0)
+            loadFirstCandidate(cat, listOf(cat), 0, fromHome)
             return
         }
         // macCMS / spider 站的首分类常是空容器，在同级兄弟里最多再试 2 个
@@ -900,13 +994,32 @@ class MainActivity : AppCompatActivity() {
                     !PinStore.shouldHide(it.name, PinStore.get(this), PinStore.isVodUnlocked())
             }.take(2)
         }
-        loadFirstCandidate(cat, siblings, 0)
+        loadFirstCandidate(cat, siblings, 0, fromHome)
     }
 
-    private fun loadFirstCandidate(cat: Category, candidates: List<Category>, idx: Int) {
+    private fun loadFirstCandidate(
+        cat: Category,
+        candidates: List<Category>,
+        idx: Int,
+        fromHome: Boolean = false,
+    ) {
         if (idx >= candidates.size) {
-            // 全空也回到第一个，保持高亮和内容一致
-            status.text = "【${currentSite?.name.orEmpty()} / ${cat.name}】这个分类没有返回内容，用「搜索」找片名"
+            loadingView.visibility = View.GONE
+            // 首屏第一次就没内容：重跑一次首页（等价于用户手点一次站点），比反复重拉同一分类有效
+            if (fromHome && !homeReloaded) {
+                homeReloaded = true
+                Trace.i("cat", "首屏分类全空（${cat.id}/${cat.name}），重跑一次首页")
+                loadHome()
+                return
+            }
+            // 全空也回到第一个，保持高亮和内容一致；首页有推荐位就先铺上，别留一块空屏
+            val home = homeVideos
+            if (home.isNotEmpty()) {
+                setItems(home)
+                status.text = "【${currentSite?.name.orEmpty()}】${cat.name} 暂无内容，先看首页推荐"
+            } else {
+                status.text = "【${currentSite?.name.orEmpty()} / ${cat.name}】这个分类没有返回内容，用「搜索」找片名"
+            }
             return
         }
         val c = candidates[idx]
@@ -921,22 +1034,40 @@ class MainActivity : AppCompatActivity() {
         catOpenEnded = false
         catExhausted = false
         catTotal = 0
-        status.text = "【${site.name}】${c.name} 加载中…"
+        loadingView.visibility = View.VISIBLE
+        status.text = "【${site.name}】${c.name} 载入中…"
         catJob?.cancel()
         catJob = lifecycleScope.launch {
             try {
-                val res = when {
-                    KazumiApi.isKazumi(site) -> KazumiApi.categoryPage(site, c.id, 1)
-                    CmsApi.isCms(site) -> CmsApi.categoryPage(site, c.id, 1)
-                    else -> {
-                        val clazz = site.spiderClass ?: return@launch
-                        SpiderEngine.categoryPage(clazz, c.id, "1", site.ext, filterValues.toMap())
-                    }
+                var res = fetchCategoryPage(site, c)
+                // 刚开机 / 刚换接口时解析库的本地代理、站点令牌都还没热，首次请求常返回空列表。
+                // 按总预算重拉（最多 5 次、累计约 17 秒），确认为空的分类记下来，下次不再干等。
+                val emptyKey = catKey(site, c)
+                var tries = 0
+                while (idx == 0 && res.videos.isEmpty() && emptyKey !in emptyCats &&
+                    tries < retryDelays.size
+                ) {
+                    status.text = "【${site.name}】${c.name} 载入中… 第 ${tries + 2} 次尝试"
+                    delay(retryDelays[tries])
+                    if (seq != fetchSeq) return@launch
+                    res = fetchCategoryPage(site, c)
+                    tries++
                 }
                 if (seq != fetchSeq) return@launch
+                // 现象：首分类连续为空，但先点别的分类（成功一次）再切回来就有了。
+                // 说明站点要「成功过一次其它分类」之后才给数据，这里照这个顺序垫一次再回头拉。
+                if (idx == 0 && res.videos.isEmpty() && candidates.size > 1) {
+                    val pad = candidates[1]
+                    runCatching { fetchCategoryPage(site, pad) }
+                    if (seq != fetchSeq) return@launch
+                    Trace.i("cat", "首分类空，先拉兄弟 ${pad.id}/${pad.name} 垫一次，再回头拉 ${c.id}/${c.name}")
+                    res = fetchCategoryPage(site, c)
+                }
+                if (seq != fetchSeq) return@launch
+                if (idx == 0 && res.videos.isEmpty()) emptyCats += emptyKey
                 DoubanStore.warm(res.videos)
                 if (res.videos.isEmpty() && idx + 1 < candidates.size) {
-                    loadFirstCandidate(cat, candidates, idx + 1)
+                    loadFirstCandidate(cat, candidates, idx + 1, fromHome)
                     return@launch
                 }
                 if (c.id != cat.id) {
@@ -970,7 +1101,10 @@ class MainActivity : AppCompatActivity() {
                 status.text = "分类失败：${e.message}"
                 Log.e("MainActivity", "category failed", e)
             } finally {
-                if (seq == fetchSeq) loadingPage = false
+                if (seq == fetchSeq) {
+                    loadingPage = false
+                    loadingView.visibility = View.GONE
+                }
             }
         }
     }
@@ -994,7 +1128,7 @@ class MainActivity : AppCompatActivity() {
                     CmsApi.categoryPage(site, cat.id, page)
                 } else {
                     val clazz = site.spiderClass ?: return@launch
-                    SpiderEngine.categoryPage(clazz, cat.id, page.toString(), site.ext, filterValues.toMap())
+                    SpiderEngine.categoryPage(clazz, cat.id, page.toString(), site.ext, filterValues.toMap(), site.jar)
                 }
                 if (seq != fetchSeq) return@launch
                 if (res.videos.isEmpty()) {

@@ -198,6 +198,18 @@
                 android:paddingBottom="14dp"
                 android:scrollbars="none" />
 
+            <!-- 切站点/切分类时先把这个摆出来，网格清空，别让上一站的旧海报留在那儿 -->
+            <TextView
+                android:id="@+id/loadingView"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center"
+                android:focusable="false"
+                android:text="载入中…"
+                android:textColor="@color/text_dim"
+                android:textSize="18sp"
+                android:visibility="gone" />
+
         </FrameLayout>
     </LinearLayout>
 </LinearLayout>

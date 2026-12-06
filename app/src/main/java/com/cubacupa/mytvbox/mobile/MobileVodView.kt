@@ -26,9 +26,11 @@ import com.cubacupa.mytvbox.FilterGroup
 import com.cubacupa.mytvbox.R
 import com.cubacupa.mytvbox.Site
 import com.cubacupa.mytvbox.SpiderEngine
+import com.cubacupa.mytvbox.Trace
 import com.cubacupa.mytvbox.Vod
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 /** 点播 Tab：竖屏信息架构——站点/搜索 + 分类横滑 + 2 列海报 + 上拉分页 */
@@ -41,6 +43,17 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
     private var fetchSeq = 0
     private var job: Job? = null
     private var cats: List<Category> = emptyList()
+    /** 首页推荐位：分类全空时拿来兜底，别给用户一块空屏 */
+    private var homeVideos: List<Vod> = emptyList()
+    /** 已确认为空的分类：下次直接走兜底，不再干等十几秒 */
+    private val emptyCats = mutableSetOf<String>()
+    /** 分类返回空时重拉同一分类的间隔；重拉本身未必有用，超过这点等待就该换招 */
+    private val retryDelays = longArrayOf(1_200L, 2_000L)
+    /**
+     * 首屏第一个分类拿到空白时，自动重跑一次首页。
+     * 实测：重启后第一次 home 刚回来时分类接口返回空，用户手点一次站点（等于重跑 home）立刻正常。
+     */
+    private var homeReloaded = false
     private var currentCat: Category? = null
     /** 当前选中的一级分类（null = 该站没有二级分类） */
     private var currentTop: Category? = null
@@ -67,6 +80,7 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
     private lateinit var emptyView: TextView
     private lateinit var grid: RecyclerView
     private lateinit var spinner: ProgressBar
+    private lateinit var loadingBox: LinearLayout
 
     /** 豆瓣评分异步补全后刷新卡片角标 */
     private val doubanListener: () -> Unit = { adapter.refreshDouban() }
@@ -190,11 +204,25 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
             visibility = View.GONE
         }
         wrap.addView(emptyView)
-        spinner = ProgressBar(ctx).apply {
-            layoutParams = FrameLayout.LayoutParams(MUi.dp(ctx, 36), MUi.dp(ctx, 36), Gravity.CENTER or Gravity.BOTTOM)
+        // 载入中：转圈 + 文案一起居中。切站点/切分类时先把它显示出来，
+        // 别让用户对着上一站的旧海报猜「到底点没点上」
+        loadingBox = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(MUi.WRAP, MUi.WRAP, Gravity.CENTER)
             visibility = View.GONE
         }
-        wrap.addView(spinner)
+        spinner = ProgressBar(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(MUi.dp(ctx, 36), MUi.dp(ctx, 36)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+        }
+        loadingBox.addView(spinner)
+        loadingBox.addView(MUi.text(ctx, "载入中…", 13f, R.color.m_text_3).apply {
+            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply { topMargin = MUi.dp(ctx, 8) }
+            gravity = Gravity.CENTER_HORIZONTAL
+        })
+        wrap.addView(loadingBox)
         addView(wrap)
     }
 
@@ -360,11 +388,25 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
         val site = repo.current ?: run {
             emptyView.text = "还没有可用站点，去「我的 → 设置」添加接口"
             emptyView.visibility = View.VISIBLE
+            loadingBox.visibility = View.GONE
             return
         }
         val my = ++seq
-        emptyView.visibility = View.GONE
-        statusView.text = "【${site.name}】加载首页…"
+        // 先清场：上一站的分类、海报、筛选全部撤掉，只留「载入中」。
+        // 原来是等结果回来才清，看着像没反应；失败时错误文案还会压在旧海报上。
+        cats = emptyList()
+        homeVideos = emptyList()
+        emptyCats.clear()
+        currentCat = null
+        currentTop = null
+        filterValues.clear()
+        updateFilterBtn()
+        topScroll.visibility = View.GONE
+        topRow.removeAllViews()
+        categoryRow.removeAllViews()
+        clearForLoading()
+        statusView.text = "【${site.name}】载入中…"
+        var handedOff = false
         activity.lifecycleScope.launch {
             try {
                 val r = repo.home(site)
@@ -374,11 +416,14 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                 filterValues.clear()
                 updateFilterBtn()
                 cats = r.categories
+                homeVideos = r.videos
                 currentCat = null
                 currentTop = null
                 val first = renderCats()
                 if (first != null) {
-                    loadCategory(first)
+                    // 转给分类请求接手，转圈由它关，这里别抢着关
+                    handedOff = true
+                    loadCategory(first, fromHome = true)
                 } else {
                     setItems(r.videos)
                     statusView.text = "【${site.name}】首页 ${r.videos.size} 部"
@@ -388,8 +433,11 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
             } catch (e: Throwable) {
                 if (my != seq) return@launch
                 statusView.text = "首页失败：${e.message}"
+                setItems(emptyList())
                 emptyView.text = "首页加载失败：${e.message}"
                 emptyView.visibility = View.VISIBLE
+            } finally {
+                if (my == seq && !handedOff) loadingBox.visibility = View.GONE
             }
         }
     }
@@ -441,7 +489,12 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
         if (first != null) loadCategory(first)
     }
 
-    private fun loadCategory(cat: Category) {
+    /** 分类身份：同一站、同一分类、同一组筛选才复用「已确认为空」的判断 */
+    private fun catKey(site: Site, c: Category): String =
+        site.key + "|" + c.id + "|" +
+            filterValues.toSortedMap().entries.joinToString(",") { "${it.key}=${it.value}" }
+
+    private fun loadCategory(cat: Category, fromHome: Boolean = false) {
         val site = repo.current ?: return
         currentCat = cat
         renderCats()
@@ -451,19 +504,57 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
         openEnded = false
         exhausted = false
         loading = true
-        spinner.visibility = View.VISIBLE
-        statusView.text = "【${site.name} / ${cat.name}】加载中…"
+        clearForLoading()
+        statusView.text = "【${site.name} / ${cat.name}】载入中…"
         job?.cancel()
         job = activity.lifecycleScope.launch {
             try {
-                val r = repo.category(site, cat.id, 1, filterValues.toMap())
+                val key = catKey(site, cat)
+                val t0 = System.currentTimeMillis()
+                var r = repo.category(site, cat.id, 1, filterValues.toMap())
+                Trace.i("cat", "${site.key} ${cat.id}/${cat.name} ${System.currentTimeMillis() - t0}ms n=${r.videos.size} total=${r.total} msg=${r.msg}")
+                // 首次空结果可能只是站点状态没就绪；重拉一两次，仍空就该换招，别让用户干等
+                var tries = 0
+                while (r.videos.isEmpty() && key !in emptyCats && tries < retryDelays.size) {
+                    statusView.text = "【${cat.name}】载入中… 第 ${tries + 2} 次尝试"
+                    delay(retryDelays[tries])
+                    if (my != fetchSeq) return@launch
+                    val t1 = System.currentTimeMillis()
+                    r = repo.category(site, cat.id, 1, filterValues.toMap())
+                    Trace.i("cat", "${site.key} ${cat.id}/${cat.name} retry ${System.currentTimeMillis() - t1}ms n=${r.videos.size}")
+                    tries++
+                }
                 if (my != fetchSeq) return@launch
-                DoubanStore.warm(r.videos)
-                setItems(r.videos)
-                page = r.page.coerceAtLeast(1)
-                pageCount = r.pageCount.coerceAtLeast(page)
-                openEnded = r.openEnded
+                // 现象：首分类连续为空，但先点别的分类（成功一次）再切回来就有了。
+                // 站点要「成功过一次其它分类」之后才给数据，这里照这个顺序垫一次再回头拉。
+                if (r.videos.isEmpty()) {
+                    val pad = cats.firstOrNull { it.id != cat.id }
+                    if (pad != null) {
+                        runCatching { repo.category(site, pad.id, 1, filterValues.toMap()) }
+                        if (my != fetchSeq) return@launch
+                        Trace.i("cat", "首分类空，先拉 ${pad.id}/${pad.name} 垫一次，再回头拉 ${cat.id}/${cat.name}")
+                        r = repo.category(site, cat.id, 1, filterValues.toMap())
+                    }
+                }
+                if (r.videos.isEmpty()) emptyCats += key
+                // 首屏第一次就没内容：重跑一次首页（等价于用户手点一次站点），比反复重拉同一分类有效
+                if (r.videos.isEmpty() && fromHome && !homeReloaded) {
+                    homeReloaded = true
+                    Trace.i("cat", "首屏分类全空（${cat.id}/${cat.name}），重跑一次首页")
+                    loadHome()
+                    return@launch
+                }
+                // 分类真空、但首页有推荐位：先铺推荐，别留一块空屏
+                val home = homeVideos
+                val useHome = r.videos.isEmpty() && home.isNotEmpty()
+                val shown = if (useHome) home else r.videos
+                DoubanStore.warm(shown)
+                setItems(shown)
+                page = if (useHome) 1 else r.page.coerceAtLeast(1)
+                pageCount = if (useHome) 1 else r.pageCount.coerceAtLeast(page)
+                openEnded = !useHome && r.openEnded
                 statusView.text = when {
+                    useHome -> "【${cat.name}】暂无内容，先看首页推荐"
                     r.videos.isEmpty() -> "【${cat.name}】${r.msg.ifBlank { "这个分类没有内容" }}"
                     r.total > 0 -> "【${cat.name}】共 ${r.total} 部"
                     // 网盘站不给总数，只有每页固定条数，别把一页的数量说成总数
@@ -477,7 +568,7 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
             } finally {
                 if (my == fetchSeq) {
                     loading = false
-                    spinner.visibility = View.GONE
+                    loadingBox.visibility = View.GONE
                 }
             }
         }
@@ -490,7 +581,7 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
         val my = ++fetchSeq
         val next = page + 1
         loading = true
-        spinner.visibility = View.VISIBLE
+        // 翻页是追加，不清海报也不盖遮罩，只靠状态行说一句
         statusView.text = "加载第 $next 页…"
         job = activity.lifecycleScope.launch {
             try {
@@ -518,20 +609,29 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                 if (my != fetchSeq) return@launch
                 statusView.text = "翻页失败：${e.message}"
             } finally {
-                if (my == fetchSeq) {
-                    loading = false
-                    spinner.visibility = View.GONE
-                }
+                if (my == fetchSeq) loading = false
             }
         }
     }
 
-    private fun setItems(list: List<Vod>) {
+    private fun setItems(list: List<Vod>, showEmpty: Boolean = true) {
         items.clear()
         items += list
         adapter.submit(list)
-        emptyView.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
-        if (items.isEmpty()) emptyView.text = "这个分类没有内容，换个分类或去搜索"
+        if (showEmpty) {
+            emptyView.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+            if (items.isEmpty()) emptyView.text = "这个分类没有内容，换个分类或去搜索"
+        } else {
+            // 主动清场（切站点/切分类）时不要弹「没有内容」，那是结果出来后才该说的话
+            emptyView.visibility = View.GONE
+        }
+    }
+
+    /** 切站点 / 切分类：先清海报和分类，直接把「载入中」摆出来 */
+    private fun clearForLoading() {
+        emptyView.visibility = View.GONE
+        setItems(emptyList(), showEmpty = false)
+        loadingBox.visibility = View.VISIBLE
     }
 
     private fun openDetail(v: Vod) {
