@@ -71,6 +71,8 @@ object BuiltinDefault {
         .put("quickSearch", 1)
         .put("filterable", 0)
         .also { s.ext?.let { ext -> it.put("ext", ext) } }
+        // 收进 Default 的站也要带上自己的解析库，XYQHiker 这类站只在自带 jar 里有类
+        .also { s.jar?.let { jar -> it.put("jar", SpiderEngine.siteJarUrl(jar) ?: jar) } }
 
     /** rawfile 读不到时的兜底，保证直播页不会空白 */
     const val LIVE_FALLBACK = """#EXTM3U

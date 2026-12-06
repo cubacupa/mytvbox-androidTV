@@ -396,7 +396,7 @@ class TvSitesActivity : AppCompatActivity() {
                                     sem.withPermit {
                                         val label = try {
                                             withTimeout(10_000) {
-                                                val r = SpiderEngine.home(s.spiderClass!!, s.ext)
+                                                val r = SpiderEngine.home(s.spiderClass!!, s.ext, s.jar)
                                                 when {
                                                     r.categories.isNotEmpty() || r.videos.isNotEmpty() ->
                                                         "${r.categories.size}类/${r.videos.size}片"

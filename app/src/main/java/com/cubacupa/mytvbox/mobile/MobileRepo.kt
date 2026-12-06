@@ -123,7 +123,7 @@ internal class MobileRepo(private val activity: AppCompatActivity) {
         CmsApi.isCms(site) -> CmsApi.home(site)
         else -> {
             val clazz = site.spiderClass ?: throw IllegalStateException("这个站点没有播放器类")
-            SpiderEngine.home(clazz, site.ext)
+            SpiderEngine.home(clazz, site.ext, site.jar)
         }
     }
 
@@ -133,7 +133,7 @@ internal class MobileRepo(private val activity: AppCompatActivity) {
             CmsApi.isCms(site) -> CmsApi.categoryPage(site, tid, page)
             else -> {
                 val clazz = site.spiderClass ?: throw IllegalStateException("这个站点没有播放器类")
-                SpiderEngine.categoryPage(clazz, tid, page.toString(), site.ext, filters)
+                SpiderEngine.categoryPage(clazz, tid, page.toString(), site.ext, filters, site.jar)
             }
         }
 
@@ -143,7 +143,7 @@ internal class MobileRepo(private val activity: AppCompatActivity) {
             CmsApi.isCms(site) -> CmsApi.detail(site, id)
             else -> {
                 val clazz = site.spiderClass ?: return null
-                SpiderEngine.detail(clazz, id, site.ext)
+                SpiderEngine.detail(clazz, id, site.ext, jar = site.jar)
             }
         }
 
@@ -151,7 +151,7 @@ internal class MobileRepo(private val activity: AppCompatActivity) {
     suspend fun detail(site: Site, v: Vod): Vod? =
         if (v.isFolder) {
             val clazz = site.spiderClass ?: return null
-            SpiderEngine.detailFor(clazz, site.ext, v)
+            SpiderEngine.detailFor(clazz, site.ext, v, jar = site.jar)
         } else {
             detail(site, v.id)
         }
@@ -162,7 +162,7 @@ internal class MobileRepo(private val activity: AppCompatActivity) {
             CmsApi.isCms(site) -> CmsApi.search(site, key, page)
             else -> {
                 val clazz = site.spiderClass ?: return emptyList()
-                SpiderEngine.search(clazz, key, site.ext, page.toString())
+                SpiderEngine.search(clazz, key, site.ext, page.toString(), jar = site.jar)
             }
         }
 

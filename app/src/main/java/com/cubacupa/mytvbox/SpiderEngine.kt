@@ -8,7 +8,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -107,14 +109,19 @@ object SpiderEngine {
     }
 
     /** 下载并落盘一份 jar，失败抛异常（由调用方决定是否沿用旧缓存） */
-    private fun downloadJar(ctx: Context, url: String, expectMd5: String?) {
+    private fun downloadJar(
+        ctx: Context,
+        url: String,
+        expectMd5: String?,
+        dest: File = jarFile(ctx),
+    ) {
         val req = Request.Builder().url(url).build()
         // 老电视的证书库验不过新证书链，宽松通道兜一次（见 NetFallback）
         NetFallback.execute(client, req, "spider").use { resp ->
             mark("下载响应 HTTP ${resp.code}")
             if (!resp.isSuccessful) throw Exception("下载失败 HTTP ${resp.code}")
             val body = resp.body ?: throw Exception("下载返回空")
-            val tmp = File(ctx.cacheDir, "$JAR_NAME.tmp")
+            val tmp = File(ctx.cacheDir, dest.name + ".tmp")
             body.byteStream().use { input -> tmp.outputStream().use { out -> input.copyTo(out) } }
             mark("下载完成 ${tmp.length()} 字节")
             // 404 页面 / 跳转页 / 半截包都不能喂给 DexClassLoader，ART 解 zip 时会原生崩
@@ -127,12 +134,13 @@ object SpiderEngine {
                 tmp.delete()
                 throw Exception("jar md5 校验失败，源站可能已更新")
             }
-            val dest = jarFile(ctx)
             if (!tmp.renameTo(dest)) {
                 dest.delete()
                 if (!tmp.renameTo(dest)) throw Exception("jar 落盘失败")
             }
-            runCatching { jarSrcFile(ctx).writeText(url) }
+            // 只有主 jar 需要记来源（同名固定文件，换接口会串台）；
+            // 站点级 jar 文件名按地址哈希，本身就分得开
+            if (dest.name == JAR_NAME) runCatching { jarSrcFile(ctx).writeText(url) }
             mark("jar 已就位 ${dest.length()} 字节")
         }
     }
@@ -323,6 +331,119 @@ object SpiderEngine {
 
     fun isLoaded() = loader != null
 
+    // ---------- 站点自带解析库 ----------
+
+    /**
+     * 配置里很多站自己带一份 jar（`"jar": "./jar/XYQ1.jar"` / `spider.txt;md5;…`）。
+     * 这些站的类（csp_XYQHiker 之类）顶层 spider 那个 jar 里根本没有，不按站点换 jar，
+     * 点进去就是「分类加载失败」，日志里是 Didn't find class。
+     *
+     * 同一份 jar 可能被十几个站共用，按绝对地址缓存，只加载一次。
+     */
+    private class SiteJar(val cl: dalvik.system.DexClassLoader, val file: File) {
+        @Volatile var initOk = false
+    }
+
+    private val siteJars = java.util.concurrent.ConcurrentHashMap<String, SiteJar>()
+
+    /** 站点 jar 的缓存文件名：按地址哈希，不同站点的 jar 不会互相覆盖 */
+    private fun siteJarFile(ctx: Context, url: String): File {
+        val digest = MessageDigest.getInstance("MD5").digest(url.toByteArray())
+        val key = digest.take(6).joinToString("") { "%02x".format(it) }
+        return File(ctx.cacheDir, "spider-$key.jar")
+    }
+
+    /** 把站点的 jar 字段补全成绝对地址；没有就返回 null（用顶层那份） */
+    fun siteJarUrl(siteJar: String?): String? {
+        if (siteJar.isNullOrBlank()) return null
+        val base = appContext?.let { ConfigRepository.getConfigUrl(it) }
+        return absSpiderUrl(siteJar, base)
+    }
+
+    /**
+     * 确保站点自己的 jar 已经加载并 Init 过。没有 jar 字段的站点直接返回 true。
+     * 加载失败返回 false，调用方按「这个站打不开」处理，不影响其它站。
+     */
+    suspend fun ensureSiteJar(siteJar: String?): Boolean = withContext(Dispatchers.IO) {
+        if (siteJar.isNullOrBlank()) return@withContext true
+        val ctx = appContext ?: return@withContext false
+        val parsed = parseSpider(siteJar, ConfigRepository.getConfigUrl(ctx))
+            ?: run {
+                Log.w(TAG, "站点 jar 地址无法定位：$siteJar")
+                return@withContext false
+            }
+        val url = parsed.first
+        val expectMd5 = parsed.third
+        siteJars[url]?.let { if (it.initOk) return@withContext true }
+        loadLock.withLock {
+            siteJars[url]?.let { if (it.initOk) return@withContext true }
+            val file = siteJarFile(ctx, url)
+            try {
+                var usable = jarUsable(file)
+                if (usable && expectMd5 != null) usable = md5(file) == expectMd5
+                if (!usable) {
+                    mark("下载站点 jar：$url")
+                    Log.i(TAG, "站点 jar 下载：$url")
+                    downloadJar(ctx, url, expectMd5, file)
+                }
+                val optimizedDir = File(ctx.cacheDir, "dex_opt").apply { mkdirs() }
+                val cl = dalvik.system.DexClassLoader(
+                    file.absolutePath,
+                    optimizedDir.absolutePath,
+                    null,
+                    ctx.classLoader,
+                )
+                val holder = SiteJar(cl, file)
+                // 和其它 jar 各自 Init：规则引擎类没有代理，Guard 类才有，冲突面很小
+                holder.initOk = initJar(cl, ctx)
+                if (!holder.initOk) {
+                    mark("站点 jar Init 失败")
+                    Log.w(TAG, "站点 jar Init.init 失败：$url")
+                }
+                siteJars[url] = holder
+                holder.initOk
+            } catch (e: Throwable) {
+                Log.e(TAG, "站点 jar 加载失败 $url", e)
+                mark("站点 jar 加载失败：${e.message}")
+                false
+            }
+        }
+    }
+
+    /** 取站点该用的加载器：有站点 jar 用站点的，否则用顶层那份 */
+    private fun loaderFor(siteJar: String?): dalvik.system.DexClassLoader {
+        val url = siteJarUrl(siteJar)
+        if (url != null) siteJars[url]?.let { return it.cl }
+        return loader ?: error("jar 未加载")
+    }
+
+    /**
+     * 首次用站点时补齐加载。
+     *
+     * 场景：刚在设置页换完接口就回首页点站点。接口是瞬间换好的，但 jar 要下载、
+     * dex 要加载、Init.init 要起本地代理，几十秒内 `loader` 还是空——原来这时候
+     * 直接抛「jar 未加载」，用户看到的是「站点打不开」，过一分钟再点又好了。
+     * 这里在真正调用前等一次加载完成，把它变成「慢一点但一定能开」。
+     */
+    private val loadLock = Mutex()
+
+    suspend fun ensureLoaded() {
+        if (loader != null && initDone) return
+        val ctx = appContext ?: return
+        loadLock.withLock {
+            if (loader != null && initDone) return
+            val spec = ConfigRepository.getSpiderSpec(ctx).takeIf { it.isNotBlank() }
+                ?: runCatching { ConfigRepository.cachedConfig(ctx)?.spider }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+            if (spec == null) {
+                Log.w(TAG, "ensureLoaded：没有可用的解析库地址")
+                return
+            }
+            Log.i(TAG, "首次调用站点，先补齐解析库：$spec")
+            load(ctx, spec).onFailure { Log.w(TAG, "补齐解析库失败：${it.rootMessage()}") }
+        }
+    }
+
     /**
      * 阶段打点：只在试跑进程里装。原生崩溃拿不到任何堆栈，但「最后走到哪一步」能记下来，
      * 下次就能知道是死在加载 dex、还是死在 Init.init。
@@ -358,13 +479,13 @@ object SpiderEngine {
     }
 
     @Synchronized
-    private fun spider(clazzName: String, extend: String?): Any {
-        val cl = loader ?: error("jar 未加载")
+    private fun spider(clazzName: String, extend: String?, siteJar: String? = null): Any {
+        val cl = loaderFor(siteJar)
         // 初始化没成功时，这里再补一次：站点是用的时候才真正需要代理，
         // 补起来就不用让用户重启 App
-        if (!initDone) ensureInit(cl)
+        if (!initDone && cl === loader) ensureInit(cl)
         val ext = absExt(extend)
-        val key = "$clazzName|$ext"
+        val key = "$clazzName|$ext|${siteJarUrl(siteJar) ?: ""}"
         spiderCache[key]?.let { return it }
         val cls = cl.loadClass("com.github.catvod.spider.$clazzName")
         val inst = cls.getDeclaredConstructor().newInstance()
@@ -409,12 +530,15 @@ object SpiderEngine {
         return null
     }
 
-    suspend fun home(clazz: String, extend: String?): HomeResult = withContext(Dispatchers.IO) {
-        val inst = spider(clazz, extend)
-        val json = call(inst, "homeContent", true)
-        dump("home_${clazz}", json)
-        parseHome(json)
-    }
+    suspend fun home(clazz: String, extend: String?, jar: String? = null): HomeResult =
+        withContext(Dispatchers.IO) {
+            ensureLoaded()
+            ensureSiteJar(jar)
+            val inst = spider(clazz, extend, jar)
+            val json = call(inst, "homeContent", true)
+            dump("home_${clazz}", json)
+            parseHome(json)
+        }
 
     /**
      * 分类列表。tvbox 的 categoryContent 一页固定 20 条左右，
@@ -426,9 +550,12 @@ object SpiderEngine {
         pg: String,
         extend: String?,
         filters: Map<String, String> = emptyMap(),
+        jar: String? = null,
     ): CategoryPage = withContext(Dispatchers.IO) {
+        ensureLoaded()
+        ensureSiteJar(jar)
         withTimeout(25_000) {
-            val inst = spider(clazz, extend)
+            val inst = spider(clazz, extend, jar)
             val ext = HashMap<String, String>()
             filters.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) ext[k] = v }
             val json = call(inst, "categoryContent", tid, pg, true, ext)
@@ -437,14 +564,20 @@ object SpiderEngine {
         }
     }
 
-    suspend fun category(clazz: String, tid: String, pg: String, extend: String?): List<Vod> =
-        categoryPage(clazz, tid, pg, extend).videos
+    suspend fun category(
+        clazz: String, tid: String, pg: String, extend: String?, jar: String? = null,
+    ): List<Vod> = categoryPage(clazz, tid, pg, extend, jar = jar).videos
 
     /** 详情含豆瓣评分等慢请求，加超时；超时抛 TimeoutCancellationException，调用方降级用列表数据 */
-    suspend fun detail(clazz: String, id: String, extend: String?, timeoutMs: Long = 12000): Vod? =
+    suspend fun detail(
+        clazz: String, id: String, extend: String?,
+        timeoutMs: Long = 12000, jar: String? = null,
+    ): Vod? =
         withContext(Dispatchers.IO) {
+            ensureLoaded()
+            ensureSiteJar(jar)
             withTimeout(timeoutMs) {
-                val inst = spider(clazz, extend)
+                val inst = spider(clazz, extend, jar)
                 val json = call(inst, "detailContent", listOf(id))
                 dump("detail_${clazz}_$id", json)
                 parseVodList(json).firstOrNull()
@@ -458,8 +591,12 @@ object SpiderEngine {
      * `/movies/123/@folder` 这种路径，拿去调 detailContent 只会抛 JSONException，
      * 看着就像「这个站拿不到源」。真正的线路在目录里面。
      */
-    suspend fun detailFor(clazz: String, ext: String?, v: Vod, timeoutMs: Long = 12_000): Vod? =
-        if (v.isFolder) folderPlayable(clazz, ext, v) else detail(clazz, v.id, ext, timeoutMs)
+    suspend fun detailFor(
+        clazz: String, ext: String?, v: Vod, timeoutMs: Long = 12_000, jar: String? = null,
+    ): Vod? {
+        if (v.isFolder) return folderPlayable(clazz, ext, v, jar = jar)
+        return detail(clazz, v.id, ext, timeoutMs, jar)
+    }
 
     /**
      * 把一个目录展开成可播的片子：目录里可能还是一层目录（每个网盘一个），
@@ -468,12 +605,16 @@ object SpiderEngine {
      * 一条都拿不到返回 null —— 调用方据此不把它列进来源列表，
      * 而不是先列出来、点进去再说一句「也拿不到播放源」。
      */
-    suspend fun folderPlayable(clazz: String, ext: String?, folder: Vod, maxCalls: Int = 6): Vod? {
+    suspend fun folderPlayable(
+        clazz: String, ext: String?, folder: Vod, maxCalls: Int = 6, jar: String? = null,
+    ): Vod? {
         val budget = intArrayOf(maxCalls)
+        ensureLoaded()
+        ensureSiteJar(jar)
         // 一个目录里可能挂几十个网盘条目，逐个问太慢；给个总时限，
         // 超时当拿不到，别把整个搜源拖死（其他站的结果也跟着一起等）
         val lines = try {
-            withTimeoutOrNull(20_000) { linesUnder(clazz, ext, folder, 0, budget) }
+            withTimeoutOrNull(20_000) { linesUnder(clazz, ext, folder, 0, budget, jar) }
         } catch (e: Throwable) {
             null
         } ?: emptyList()
@@ -484,12 +625,12 @@ object SpiderEngine {
     }
 
     private suspend fun linesUnder(
-        clazz: String, ext: String?, v: Vod, depth: Int, budget: IntArray,
+        clazz: String, ext: String?, v: Vod, depth: Int, budget: IntArray, jar: String? = null,
     ): List<PlayLine> {
         if (!v.isFolder) {
             if (budget[0] <= 0) return emptyList()
             budget[0]--
-            val d = try { detail(clazz, v.id, ext, 12_000) } catch (e: Throwable) { null } ?: return emptyList()
+            val d = try { detail(clazz, v.id, ext, 12_000, jar) } catch (e: Throwable) { null } ?: return emptyList()
             // 同一部片在几个网盘里各有一份，用目录名当线路前缀，界面上才分得清
             val prefix = v.name.trim()
             return d.lines.filter { it.urls.isNotEmpty() }.map { l ->
@@ -501,10 +642,10 @@ object SpiderEngine {
         // 这种不用再发请求；拿 id 去问 categoryContent 反而会被当路径解析失败。
         val inline = parseInlineFolder(v.id)
         val kids = if (inline.isNotEmpty()) inline else {
-            try { categoryPage(clazz, v.id, "1", ext).videos } catch (e: Throwable) { emptyList() }
+            try { categoryPage(clazz, v.id, "1", ext, jar = jar).videos } catch (e: Throwable) { emptyList() }
         }
         if (kids.isEmpty()) return emptyList()
-        return kids.take(8).flatMap { linesUnder(clazz, ext, it, depth + 1, budget) }
+        return kids.take(8).flatMap { linesUnder(clazz, ext, it, depth + 1, budget, jar) }
     }
 
     /** 目录 id 是 JSON 时取出里面的子项；不是 JSON 返回空 */
@@ -525,10 +666,12 @@ object SpiderEngine {
 
     suspend fun search(
         clazz: String, key: String, extend: String?,
-        pg: String = "1", timeoutMs: Long = 25_000,
+        pg: String = "1", timeoutMs: Long = 25_000, jar: String? = null,
     ): List<Vod> = withContext(Dispatchers.IO) {
+        ensureLoaded()
+        ensureSiteJar(jar)
         withTimeout(timeoutMs) {
-            val inst = spider(clazz, extend)
+            val inst = spider(clazz, extend, jar)
             // 先按标准三参签名调；抛异常（老 jar 只有两参）或返回空列表时，
             // 再试两参——部分 Guard 站真身只认两参，三参会被当成不同入口返回空。
             var json = try {
@@ -551,10 +694,14 @@ object SpiderEngine {
     }
 
     /** 返回 {flag, url, parse} —— parse 非空时需要走解析站，调用方处理 */
-    suspend fun play(clazz: String, flag: String, id: String, extend: String?): PlayResult =
+    suspend fun play(
+        clazz: String, flag: String, id: String, extend: String?, jar: String? = null,
+    ): PlayResult =
         withContext(Dispatchers.IO) {
+            ensureLoaded()
+            ensureSiteJar(jar)
             withTimeout(15000) {
-                val inst = spider(clazz, extend)
+                val inst = spider(clazz, extend, jar)
                 val json = call(inst, "playerContent", flag, id, emptyList<String>())
                 dump("play_${clazz}_${flag}", json)
                 parsePlay(json)
@@ -610,7 +757,7 @@ object SpiderEngine {
                     sem.withPermit {
                         try {
                             // search() 自带 25 秒超时，这里不再嵌套短超时把它提前 cancel
-                            val list = search(site.spiderClass!!, q, site.ext)
+                            val list = search(site.spiderClass!!, q, site.ext, jar = site.jar)
                             val best = list.firstOrNull { sameTitle(it.name, q) }
                             Log.i(TAG, "searchAll ${site.key}: ${list.size} 条，同名=${best?.name ?: "-"}")
                             Trace.i("searchAll", "${site.key}: ${list.size} 条，同名=${best?.name ?: "-"}")
@@ -619,7 +766,7 @@ object SpiderEngine {
                                 // 否则点一次弹一句「也拿不到播放源」，白白占一行
                                 val playable = if (best.isFolder) {
                                     try {
-                                        folderPlayable(site.spiderClass!!, site.ext, best)
+                                        folderPlayable(site.spiderClass!!, site.ext, best, jar = site.jar)
                                     } catch (_: Throwable) {
                                         null
                                     }

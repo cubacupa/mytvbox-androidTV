@@ -11,6 +11,12 @@ data class Site(
     val searchable: Boolean = true,
     /** 原样透传给 spider.init(ctx, ext)：可能是 JSON 对象、数组，也可能是加密字符串 */
     val ext: String? = null,
+    /**
+     * 站点自带解析库。配置里不少站（如 csp_XYQHiker 系）的类只在自己的 jar 里，
+     * 顶层 spider 那个 jar 根本没有这个类；不按站点换 jar 就只会「分类加载失败」。
+     * 形如 "./jar/XYQ1.jar" 或 "https://.../spider.txt;md5;HASH"，为空表示用顶层那份。
+     */
+    val jar: String? = null,
 ) {
     val isSpider: Boolean get() = type == 3 || api.startsWith("csp_") || api.startsWith("js:")
     /** Kazumi 规则站：type=9 + kazumi:// 伪协议，不走 spider 引擎 */
@@ -59,6 +65,7 @@ data class TvConfig(
                         is String -> e
                         else -> e.toString()
                     },
+                    jar = s.optString("jar").trim().takeIf { it.isNotEmpty() },
                 )
             }
             val parses = mutableListOf<ParseSite>()

@@ -80,6 +80,7 @@ object MySitesStore {
                         is String -> e
                         else -> e.toString()
                     },
+                    jar = o.optString("jar").trim().takeIf { it.isNotEmpty() },
                 )
             }
         } catch (_: Throwable) {
@@ -111,6 +112,9 @@ object MySitesStore {
                 .put("quickSearch", 1)
                 .put("filterable", 0)
             it.ext?.let { ext -> o.put("ext", ext) }
+            // 站点自己那份解析库也要跟着走，否则收进来的 XYQHiker 类站换个接口就再也打不开；
+            // 相对地址在这儿已经失去参照，能补成绝对地址就先补
+            it.jar?.let { jar -> o.put("jar", SpiderEngine.siteJarUrl(jar) ?: jar) }
             arr.put(o)
         }
         ctx.getSharedPreferences(PREF_SITES, Context.MODE_PRIVATE).edit()

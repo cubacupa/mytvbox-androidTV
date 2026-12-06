@@ -81,7 +81,7 @@ class PlayLauncher(
                 var pluginMsg = ""
                 if (clazz != null) {
                     try {
-                        val pr = withTimeoutOrNull(15_000) { SpiderEngine.play(clazz, flag, directUrl, owner.ext) }
+                        val pr = withTimeoutOrNull(15_000) { SpiderEngine.play(clazz, flag, directUrl, owner.ext, owner.jar) }
                         if (pr != null) {
                             if (pr.url.isNotBlank()) page = pr.url
                             parse = pr.parse
@@ -399,5 +399,8 @@ class PlayLauncher(
             RegexOption.IGNORE_CASE,
         )
         private fun isNetDiskShare(url: String) = NET_DISK.containsMatchIn(url)
+
+        /** 详情页据此把按钮文案换成「网盘解析中…」：网盘要拆目录、找直链，比直链慢得多 */
+        fun isNetDiskUrl(url: String): Boolean = isNetDiskShare(url)
     }
 }

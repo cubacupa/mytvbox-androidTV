@@ -372,7 +372,7 @@ class SearchActivity : AppCompatActivity() {
     private suspend fun searchOne(site: Site, wd: String, ext: String? = site.ext): List<Vod> = when {
         KazumiApi.isKazumi(site) -> KazumiApi.search(this, site, wd)
         CmsApi.isCms(site) -> CmsApi.search(site, wd, 1)
-        site.spiderClass != null -> SpiderEngine.search(site.spiderClass!!, wd, ext)
+        site.spiderClass != null -> SpiderEngine.search(site.spiderClass!!, wd, ext, jar = site.jar)
         else -> emptyList()
     }
 

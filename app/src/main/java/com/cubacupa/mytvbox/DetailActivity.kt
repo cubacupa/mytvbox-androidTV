@@ -306,7 +306,7 @@ class DetailActivity : AppCompatActivity() {
             val detailTimeout = if (v.isFolder) 45_000L else 15_000L
             var d = try {
                 withTimeoutOrNull(detailTimeout) {
-                    SpiderEngine.detailFor(clazz, s.ext, v)
+                    SpiderEngine.detailFor(clazz, s.ext, v, jar = s.jar)
                 }
             } catch (e: Throwable) {
                 null
@@ -318,7 +318,7 @@ class DetailActivity : AppCompatActivity() {
                 kotlinx.coroutines.delay(1_200)
                 d = try {
                     withTimeoutOrNull(minOf(detailTimeout, 8_000L)) {
-                        SpiderEngine.detailFor(clazz, s.ext, v)
+                        SpiderEngine.detailFor(clazz, s.ext, v, jar = s.jar)
                     }
                 } catch (e: Throwable) {
                     null
@@ -726,7 +726,7 @@ class DetailActivity : AppCompatActivity() {
             // 搜的时候已经展开过目录的，直接用，不再等第二次网络
             val d = hit.detail ?: try {
                 hit.site.spiderClass?.let { withTimeoutOrNull(15_000) {
-                    SpiderEngine.detailFor(it, hit.site.ext, hit.vod)
+                    SpiderEngine.detailFor(it, hit.site.ext, hit.vod, jar = hit.site.jar)
                 } }
             } catch (e: Throwable) {
                 null
