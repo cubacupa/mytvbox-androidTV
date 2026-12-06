@@ -19,6 +19,9 @@ import com.frostwire.jlibtorrent.alerts.DhtBootstrapAlert;
 import com.frostwire.jlibtorrent.alerts.Alert;
 import com.frostwire.jlibtorrent.alerts.AlertType;
 import com.frostwire.jlibtorrent.alerts.MetadataReceivedAlert;
+import com.frostwire.jlibtorrent.alerts.PeerConnectAlert;
+import com.frostwire.jlibtorrent.alerts.PeerDisconnectedAlert;
+import com.frostwire.jlibtorrent.alerts.PeerErrorAlert;
 import com.frostwire.jlibtorrent.alerts.TorrentErrorAlert;
 import com.frostwire.jlibtorrent.alerts.TrackerErrorAlert;
 import com.frostwire.jlibtorrent.alerts.TrackerReplyAlert;
@@ -71,6 +74,8 @@ public final class MagnetStream implements Closeable {
     private static final String TAG = "MagnetStream";
 
     static final long METADATA_TIMEOUT_MS = 180000L;
+    // 已经连上人、但元数据迟迟不来时的上限（磁力索引站的冷种子可能要几分钟）
+    static final long METADATA_MAX_MS = 300000L;
     static final long PIECE_TIMEOUT_MS = 45000L;
     // 首片要多等：冷种子前 20 秒常常连不上人，45 秒就放弃太早
     static final long INITIAL_TIMEOUT_MS = 90000L;
@@ -110,23 +115,71 @@ public final class MagnetStream implements Closeable {
     volatile long fileOffset;
     volatile int pieceLength;
     volatile String nativeFailure;
+    // 下载速度快照：界面在黑屏转圈时显示「xx MB/s」，让用户看出是在下还是在等
+    volatile long rateBps;
+    volatile long doneBytes;
+    volatile long totalBytes;
+    volatile int peerCount;
+    // 连上过的最多人数：中途掉到 0 时状态行不能退回「正在找分享者」，
+    // 否则用户先看到「已连上 3 个」，几秒后又变成「找不到人」，前后矛盾。
+    volatile int peakPeers;
+    volatile int swarmPeers;
+    volatile int connectCandidates;
+    final AtomicBoolean sampling = new AtomicBoolean();
+    // 手机上 logcat 主缓冲区被系统日志冲得只剩几分钟，磁力排查完根本捞不到记录，
+    // 这里同时写一份到 cache/dbg/magnet.log，事后可以直接读。
+    final File diagFile;
+    final java.util.concurrent.atomic.AtomicInteger peersOk =
+            new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger peersFailed =
+            new java.util.concurrent.atomic.AtomicInteger();
+    final java.util.concurrent.atomic.AtomicInteger peersGone =
+            new java.util.concurrent.atomic.AtomicInteger();
 
-    private MagnetStream(Listener listener, File directory, Handler main) throws IOException {
+    private MagnetStream(Listener listener, File directory, File diagFile, Handler main)
+            throws IOException {
         this.listener = listener;
         this.directory = directory.getCanonicalFile();
+        this.diagFile = diagFile;
         this.main = main;
         if (!this.directory.mkdirs() && !this.directory.isDirectory()) {
             throw new IOException("无法创建磁力播放缓存");
         }
     }
 
+    /** 同时进 logcat 和 cache/dbg/magnet.log；超过 256KB 就滚一份旧的 */
+    synchronized void diag(String line) {
+        android.util.Log.i(TAG, line);
+        try {
+            if (diagFile == null) return;
+            if (diagFile.length() > 256 * 1024) {
+                File old = new File(diagFile.getParentFile(), "magnet.old.log");
+                //noinspection ResultOfMethodCallIgnored
+                old.delete();
+                //noinspection ResultOfMethodCallIgnored
+                diagFile.renameTo(old);
+            }
+            String stamp =
+                    new java.text.SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US)
+                            .format(new java.util.Date());
+            try (java.io.FileWriter writer = new java.io.FileWriter(diagFile, true)) {
+                writer.write(stamp + " " + line + "\n");
+            }
+        } catch (Throwable ignored) {
+            // 诊断日志写不进去不能影响播放
+        }
+    }
+
     public static MagnetStream start(Context context, String magnet, Listener listener)
             throws IOException {
-        File dir =
-                new File(
-                        context.getApplicationContext().getCacheDir(),
-                        "magnet-streams/session-" + UUID.randomUUID());
-        MagnetStream stream = new MagnetStream(listener, dir, new Handler(Looper.getMainLooper()));
+        File cache = context.getApplicationContext().getCacheDir();
+        File dir = new File(cache, "magnet-streams/session-" + UUID.randomUUID());
+        File diagDir = new File(cache, "dbg");
+        //noinspection ResultOfMethodCallIgnored
+        diagDir.mkdirs();
+        MagnetStream stream =
+                new MagnetStream(
+                        listener, dir, new File(diagDir, "magnet.log"), new Handler(Looper.getMainLooper()));
         stream.control.execute(
                 () -> {
                     if (Build.VERSION.SDK_INT < 26) {
@@ -162,6 +215,100 @@ public final class MagnetStream implements Closeable {
         dispatch(() -> listener.progress(message));
     }
 
+    /**
+     * 每 700ms 采一次下载速度。分片校验完才计入 totalDone，数据是一跳一跳的，
+     * 所以对瞬时值做平滑；没有新数据时逐次减半，避免停了还显示旧速度。
+     */
+    void startSampler() {
+        if (!sampling.compareAndSet(false, true)) return;
+        daemon("magnet-speed")
+                .newThread(
+                        () -> {
+                            long lastDone = -1;
+                            long lastAt = System.currentTimeMillis();
+                            while (!closed.get()) {
+                                try {
+                                    TorrentHandle h = handle;
+                                    if (h != null && h.isValid()) {
+                                        TorrentStatus st = h.status();
+                                        long now = System.currentTimeMillis();
+                                        long done = st.totalDone();
+                                        long span = now - lastAt;
+                                        if (lastDone >= 0 && span >= 200) {
+                                            long inst =
+                                                    Math.max(0, done - lastDone) * 1000 / span;
+                                            rateBps =
+                                                    inst == 0
+                                                            ? rateBps / 2
+                                                            : (rateBps <= 0
+                                                                    ? inst
+                                                                    : (rateBps * 2 + inst) / 3);
+                                        }
+                                        lastDone = done;
+                                        lastAt = now;
+                                        doneBytes = done;
+                                        totalBytes = st.totalWanted();
+                                        peerCount = st.numPeers();
+                                        if (peerCount > peakPeers) peakPeers = peerCount;
+                                        swarmPeers = st.listPeers();
+                                        connectCandidates = st.connectCandidates();
+                                    }
+                                    Thread.sleep(700);
+                                } catch (Throwable ignored) {
+                                    // 采样失败不影响播放
+                                }
+                            }
+                        })
+                .start();
+    }
+
+    public long rateBps() {
+        return closed.get() ? 0 : rateBps;
+    }
+
+    public long doneBytes() {
+        return doneBytes;
+    }
+
+    public long totalBytes() {
+        return totalBytes;
+    }
+
+    public int peerCount() {
+        return peerCount;
+    }
+
+    public boolean isClosed() {
+        return closed.get();
+    }
+
+    /** 1.2 MB/s / 320 KB/s；还没跑起来返回空串 */
+    static String rateText(long bps) {
+        if (bps >= 1024L * 1024L) {
+            return String.format(Locale.US, "%.1f MB/s", bps / 1048576.0);
+        }
+        if (bps >= 1024L) return String.format(Locale.US, "%d KB/s", bps / 1024);
+        return "";
+    }
+
+    /** 给状态行用的「44 MB · 1.2 MB/s」 */
+    String progressText() {
+        StringBuilder out = new StringBuilder();
+        out.append(doneBytes / (1024 * 1024)).append(" MB");
+        String rate = rateText(rateBps);
+        if (!rate.isEmpty()) out.append(" · ").append(rate);
+        return out.toString();
+    }
+
+    /** 等元数据时的状态行：区分「没找到人」和「找到人但连不上」 */
+    String swarmText() {
+        if (peerCount > 0) return "已连上 " + peerCount + " 个分享者，正在获取文件列表…";
+        // 连上过又掉光：实话实说在重连，不要退回「正在找分享者」
+        if (peakPeers > 0) return "分享者已断开，正在重新连接…";
+        if (swarmPeers > 0) return "找到 " + swarmPeers + " 个分享者，正在逐个连接…";
+        return "正在磁力网络里找分享者…";
+    }
+
     void begin(String magnet) {
         try {
             if (magnet == null
@@ -170,6 +317,9 @@ public final class MagnetStream implements Closeable {
                 throw new IOException("磁力地址格式不正确");
             }
             status("正在连接磁力网络，获取影片文件列表…");
+            diag(
+                    "开始磁力解析："
+                            + (magnet.length() > 200 ? magnet.substring(0, 200) + "…" : magnet));
 
             SessionParams params = new SessionParams();
             params.setPosixDiskIO();
@@ -184,6 +334,11 @@ public final class MagnetStream implements Closeable {
             settings.setInteger(
                     settings_pack.int_types.max_metadata_size.swigValue(), 8 * 1024 * 1024);
             settings.setInteger(settings_pack.int_types.max_peerlist_size.swigValue(), 500);
+            // 磁力站的种子常常一大半是死 peer：连接超时缩短、并发拉高，
+            // 才能在几分钟内把 60+ 个 peer 试一遍，而不是慢慢排队。
+            settings.setInteger(settings_pack.int_types.peer_connect_timeout.swigValue(), 8);
+            settings.setInteger(settings_pack.int_types.connection_speed.swigValue(), 60);
+            settings.setInteger(settings_pack.int_types.torrent_connect_boost.swigValue(), 100);
             // 磁力播放只靠源站那一个 http tracker 时很脆：它挂了就只剩 DHT 一条路。
             // 这里把 DHT 显式打开并补几个公共引导节点，冷启动能更快找到 peer。
             settings.setBoolean(settings_pack.bool_types.enable_dht.swigValue(), true);
@@ -207,7 +362,13 @@ public final class MagnetStream implements Closeable {
                                 AlertType.TORRENT_ERROR.swig(),
                                 AlertType.TRACKER_REPLY.swig(),
                                 AlertType.TRACKER_ERROR.swig(),
-                                AlertType.DHT_BOOTSTRAP.swig()
+                                AlertType.DHT_BOOTSTRAP.swig(),
+                                // 连 peer 的成败要看得到：磁力站一大半 peer 是死的，
+                                // 分不清「没去连」还是「连了都失败」就没法定位
+                                AlertType.PEER_CONNECT.swig(),
+                                AlertType.PEER_ERROR.swig(),
+                                // 连上又掉线最值得看：断线原因直接说明这批 peer 能不能用
+                                AlertType.PEER_DISCONNECTED.swig()
                             };
                         }
 
@@ -248,16 +409,14 @@ public final class MagnetStream implements Closeable {
                                     metadata.countDown();
                                 } else if (alert instanceof TrackerReplyAlert) {
                                     TrackerReplyAlert reply = (TrackerReplyAlert) alert;
-                                    android.util.Log.i(
-                                            TAG,
+                                    diag(
                                             "tracker 返回 peer "
                                                     + reply.numPeers()
                                                     + " 个："
                                                     + reply.trackerUrl());
                                 } else if (alert instanceof TrackerErrorAlert) {
                                     TrackerErrorAlert bad = (TrackerErrorAlert) alert;
-                                    android.util.Log.w(
-                                            TAG,
+                                    diag(
                                             "tracker 失败（连续 "
                                                     + bad.timesInRow()
                                                     + " 次）："
@@ -265,7 +424,36 @@ public final class MagnetStream implements Closeable {
                                                     + " "
                                                     + bad.errorMessage());
                                 } else if (alert instanceof DhtBootstrapAlert) {
-                                    android.util.Log.i(TAG, "DHT 已引导：" + alert.what());
+                                    diag("DHT 已引导：" + alert.what());
+                                } else if (alert instanceof PeerConnectAlert) {
+                                    int n = peersOk.incrementAndGet();
+                                    if (n <= 12) {
+                                        diag("peer 连上 " + ((PeerConnectAlert) alert).endpoint());
+                                    }
+                                } else if (alert instanceof PeerDisconnectedAlert) {
+                                    PeerDisconnectedAlert gone = (PeerDisconnectedAlert) alert;
+                                    int n = peersGone.incrementAndGet();
+                                    if (n <= 12) {
+                                        diag(
+                                                "peer 断开 "
+                                                        + gone.endpoint()
+                                                        + " "
+                                                        + gone.error().message()
+                                                        + " reason="
+                                                        + gone.reason());
+                                    }
+                                } else if (alert instanceof PeerErrorAlert) {
+                                    PeerErrorAlert bad = (PeerErrorAlert) alert;
+                                    int n = peersFailed.incrementAndGet();
+                                    if (n <= 12) {
+                                        diag(
+                                                "peer 失败 "
+                                                        + bad.endpoint()
+                                                        + " "
+                                                        + bad.operation()
+                                                        + " "
+                                                        + bad.error().message());
+                                    }
                                 } else if (alert instanceof TorrentErrorAlert) {
                                     nativeFailure =
                                             ((TorrentErrorAlert) alert).error().message();
@@ -281,6 +469,7 @@ public final class MagnetStream implements Closeable {
                     });
             session.start(params);
             checkOpen();
+            startSampler();
 
             session.download(
                     withExtraTrackers(magnet),
@@ -290,20 +479,42 @@ public final class MagnetStream implements Closeable {
             checkNative();
             // 分片轮询等 metadata：拿不到时也要能从日志看出「卡在没 peer 还是 peer 不吐元数据」
             long metaDeadline = System.currentTimeMillis() + METADATA_TIMEOUT_MS;
+            long metaStart = System.currentTimeMillis();
             long lastReport = 0;
-            while (metadata.getCount() > 0 && System.currentTimeMillis() < metaDeadline) {
+            long lastKick = 0;
+            while (metadata.getCount() > 0) {
                 metadata.await(3, TimeUnit.SECONDS);
                 checkNative();
                 checkOpen();
                 long now = System.currentTimeMillis();
-                if (now - lastReport >= 15000) {
+                // 磁力链常常一个 tracker 都没带，全靠 DHT。每 20 秒重新通告一次，
+                // 比一次 announce 之后就干等有效得多。
+                if (now - lastKick >= 20000) {
+                    lastKick = now;
+                    reannounce();
+                }
+                if (now - lastReport >= 5000) {
                     lastReport = now;
                     reportStatus();
+                    status(swarmText());
+                }
+                if (now >= metaDeadline) {
+                    // 已经连上人、或者已经有下载量的，说明只是慢，多给一轮时间；
+                    // 一个 peer 都连不上的就别让用户干等，直接报错。
+                    boolean moving = peerCount > 0 || doneBytes > 0;
+                    if (moving && now - metaStart < METADATA_MAX_MS) {
+                        metaDeadline = now + 30000;
+                    } else {
+                        break;
+                    }
                 }
             }
             if (metadata.getCount() > 0) {
                 reportStatus();
-                throw new IOException("没有连上分享者，暂时拿不到文件列表");
+                throw new IOException(
+                        peakPeers > 0
+                                ? "分享者没有提供文件列表，换一条线路试试"
+                                : "找不到可用的分享者，换一条线路试试");
             }
             checkNative();
             checkOpen();
@@ -430,6 +641,7 @@ public final class MagnetStream implements Closeable {
         long lastDone = -1;
         long lastLog = 0;
         long lastKick = 0;
+        long lastStatus = 0;
         boolean kicked = false;
         prioritize(piece);
         while (!closed.get()) {
@@ -445,9 +657,11 @@ public final class MagnetStream implements Closeable {
             if (done != lastDone) {
                 lastDone = done;
                 idleSince = now;
-                if (report) {
-                    status("磁力缓冲 " + (done / (1024 * 1024)) + " MB…");
-                }
+            }
+            // 首段缓冲每 2 秒刷一次带速度的状态行，用户能看出是在下还是卡住了
+            if (report && now - lastStatus >= 2000) {
+                lastStatus = now;
+                status("磁力缓冲 " + progressText());
             }
             if (now - lastLog >= 15000) {
                 lastLog = now;
@@ -475,10 +689,10 @@ public final class MagnetStream implements Closeable {
             if (handle != null && handle.isValid()) {
                 handle.forceReannounce();
                 handle.forceDHTAnnounce();
-                android.util.Log.i(TAG, "重新通告 tracker 与 DHT");
+                diag("重新通告 tracker 与 DHT（peers=" + peerCount + " swarm=" + swarmPeers + "）");
             }
         } catch (Throwable error) {
-            android.util.Log.w(TAG, "重新通告失败：" + error);
+            diag("重新通告失败：" + error);
         }
     }
 
@@ -746,50 +960,69 @@ public final class MagnetStream implements Closeable {
         try {
             TorrentHandle h = handle;
             if (h == null || !h.isValid()) {
-                android.util.Log.i(TAG, "status: 还没有可用的磁力句柄");
+                diag("status: 还没有可用的磁力句柄");
                 return;
             }
             TorrentStatus st = h.status();
             int trackers = h.trackers() == null ? 0 : h.trackers().size();
-            boolean h0 = false;
-            boolean h1 = false;
-            try {
-                h0 = h.havePiece(pieceAt(0));
-                h1 = h.havePiece(pieceAt(0) + 1);
-            } catch (Throwable ignored) {
-                // 只是诊断
+            // 还没拿到元数据时 pieceLength 是 0，pieceAt() 会除零，这段诊断就整段跳过
+            boolean haveMeta = pieceLength > 0;
+            String pieceInfo = "piece0=-";
+            if (haveMeta) {
+                boolean h0 = false;
+                boolean h1 = false;
+                try {
+                    h0 = h.havePiece(pieceAt(0));
+                    h1 = h.havePiece(pieceAt(0) + 1);
+                } catch (Throwable ignored) {
+                    // 只是诊断
+                }
+                pieceInfo =
+                        "piece0="
+                                + pieceAt(0)
+                                + " have0="
+                                + h0
+                                + " have1="
+                                + h1
+                                + " prio0="
+                                + h.piecePriority(pieceAt(0));
             }
-            android.util.Log.i(
-                    TAG,
+            diag(
                     "status: state="
                             + st.state()
                             + " peers="
                             + st.numPeers()
+                            + " peak="
+                            + peakPeers
                             + " seeds="
                             + st.numSeeds()
+                            + " swarm="
+                            + st.listPeers()
+                            + " candidates="
+                            + st.connectCandidates()
+                            + " connected="
+                            + peersOk.get()
+                            + " failed="
+                            + peersFailed.get()
+                            + " dropped="
+                            + peersGone.get()
                             + " trackers="
                             + trackers
                             + " done="
                             + st.totalDone()
                             + " wanted="
                             + st.totalWanted()
-                            + " piece0="
-                            + pieceAt(0)
-                            + " have0="
-                            + h0
-                            + " have1="
-                            + h1
-                            + " prio0="
-                            + h.piecePriority(pieceAt(0)));
+                            + " "
+                            + pieceInfo);
         } catch (Throwable error) {
-            android.util.Log.w(TAG, "status 读取失败：" + error);
+            diag("status 读取失败：" + error);
         }
     }
 
     void fail(String message) {
         if (!errorSent.compareAndSet(false, true) || closed.get()) return;
         String value = message == null ? "磁力播放失败" : message;
-        android.util.Log.w("MagnetStream", "fail: " + value);
+        diag("fail: " + value + " peers=" + peerCount + " peak=" + peakPeers + " done=" + doneBytes);
         // 直接投递，不走 dispatch：close() 会把 closed 置位，后续回调全被拦掉，
         // 用户就只看到界面一直挂着「正在缓冲」，永远等不到错误提示。
         Runnable notify = () -> listener.error(value);

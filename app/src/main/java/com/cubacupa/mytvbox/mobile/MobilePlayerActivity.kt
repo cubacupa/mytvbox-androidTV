@@ -54,6 +54,7 @@ class MobilePlayerActivity : AppCompatActivity() {
     private lateinit var topBar: LinearLayout
     private lateinit var titleView: TextView
     private lateinit var hintView: TextView
+    private lateinit var magnetView: TextView
     private lateinit var gestureHint: TextView
     private lateinit var spinner: ProgressBar
     private var controllerVisible = false
@@ -101,6 +102,20 @@ class MobilePlayerActivity : AppCompatActivity() {
     private val audio by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     private val handler = Handler(Looper.getMainLooper())
     private val hideHint = Runnable { hintView.visibility = View.GONE }
+    /** 磁力播放缓冲时刷下载速度，省得用户以为卡死了 */
+    private val magnetTick = object : Runnable {
+        override fun run() {
+            val p = player
+            val live = MagnetPlayback.speedOf(url)
+            if (p == null || live == null || p.playbackState != Player.STATE_BUFFERING) {
+                magnetView.visibility = View.GONE
+            } else {
+                magnetView.text = MagnetPlayback.speedText(live)
+                magnetView.visibility = View.VISIBLE
+            }
+            handler.postDelayed(this, 1_000)
+        }
+    }
     /** 只收控制条，且播放中才收；暂停时让控制条停住，方便调进度 */
     private val hideBars = Runnable {
         if (player?.isPlaying == true) playerView.hideController()
@@ -110,16 +125,23 @@ class MobilePlayerActivity : AppCompatActivity() {
         handler.postDelayed(hideBars, if (controlsTouched) 6_000L else 2_000L)
     }
     private val hideUnlock = Runnable { unlockBtn.visibility = View.GONE }
-    /** 锁定后只认单击：滑动、双击都不弹解锁按钮 */
-    private val lockTap = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-        override fun onDown(e: MotionEvent): Boolean = true
-        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
-            unlockBtn.visibility = View.VISIBLE
-            handler.removeCallbacks(hideUnlock)
-            handler.postDelayed(hideUnlock, 3_000)
-            return true
-        }
-    })
+    /**
+     * 锁定后只认单击：滑动、双击都不弹解锁按钮。
+     * 必须 lazy：GestureDetector 构造时读 ViewConfiguration→getResources()，
+     * 字段初始化早于 attachBaseContext，直接写 `= GestureDetector(this,…)` 会 NPE，
+     * 表现是「点播放进播放页立刻退回」。
+     */
+    private val lockTap by lazy {
+        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+            override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                unlockBtn.visibility = View.VISIBLE
+                handler.removeCallbacks(hideUnlock)
+                handler.postDelayed(hideUnlock, 3_000)
+                return true
+            }
+        })
+    }
 
     companion object {
         private const val TAG = "MPlayer"
@@ -273,6 +295,19 @@ class MobilePlayerActivity : AppCompatActivity() {
         }
         root.addView(spinner, FrameLayout.LayoutParams(MUi.dp(this, 40), MUi.dp(this, 40), Gravity.CENTER))
 
+        // 磁力下载速度贴在转圈下面
+        magnetView = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 12f
+            gravity = Gravity.CENTER
+            background = androidx.core.content.ContextCompat.getDrawable(this@MobilePlayerActivity, R.drawable.player_hint_bg)
+            setPadding(MUi.dp(this@MobilePlayerActivity, 10), MUi.dp(this@MobilePlayerActivity, 5),
+                MUi.dp(this@MobilePlayerActivity, 10), MUi.dp(this@MobilePlayerActivity, 5))
+            visibility = View.GONE
+        }
+        root.addView(magnetView, FrameLayout.LayoutParams(MUi.WRAP, MUi.WRAP, Gravity.CENTER).apply {
+            topMargin = MUi.dp(this@MobilePlayerActivity, 62)
+        })
+
         unlockBtn = btn("解锁", 15f) { setLocked(false) }.apply {
             visibility = View.GONE
             background = androidx.core.content.ContextCompat.getDrawable(
@@ -419,13 +454,20 @@ class MobilePlayerActivity : AppCompatActivity() {
         player = p
         playerView.player = p
         spinner.visibility = View.VISIBLE
-        val saved = if (progId.isNotBlank()) PlayProgress.get(this, progId) else 0L
+        handler.removeCallbacks(magnetTick)
+        if (MagnetPlayback.isMagnetUrl(url)) handler.post(magnetTick)
+        val saved =
+            MagnetPlayback.startPosition(
+                url,
+                if (progId.isNotBlank()) PlayProgress.get(this, progId) else 0L,
+            )
         p.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(state: Int) {
                 if (g != gen) return
                 handler.removeCallbacks(stuck115Tip)
                 if (state == Player.STATE_READY) {
                     spinner.visibility = View.GONE
+                    magnetView.visibility = View.GONE
                     patchStrayTitle()
                     if (saved > 3_000 && !resumeHintShown) {
                         resumeHintShown = true
@@ -459,8 +501,9 @@ class MobilePlayerActivity : AppCompatActivity() {
         })
         // 标题要显式设，否则片源元数据会把控制条左下角占成「摸鱼弹幕搜索」
         PlayerEngine.startFrom(p, PlayerEngine.item(net.url, title, kind), saved)
-        // 起播兜底：25 秒还没 READY 就是这条线路走不通，别让转圈一直转下去
-        handler.postDelayed({
+        // 起播兜底：25 秒还没 READY 就是这条线路走不通，别让转圈一直转下去。
+        // 磁力本来就慢（找分享者要几十秒），这条交给引擎自己的超时与速度提示。
+        if (!MagnetPlayback.isMagnetUrl(url)) handler.postDelayed({
             if (g == gen && !isFinishing && p.playbackState != Player.STATE_READY) {
                 spinner.visibility = View.GONE
                 hintView.text = "加载失败，返回换一条线路"
@@ -786,6 +829,8 @@ class MobilePlayerActivity : AppCompatActivity() {
         resolveJob = null
         handler.removeCallbacks(hideHint)
         handler.removeCallbacks(hideBars)
+        handler.removeCallbacks(magnetTick)
+        runCatching { magnetView.visibility = View.GONE }
         playerView.player = null
         player?.release()
         player = null

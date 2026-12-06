@@ -57,6 +57,8 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var hintView: TextView
     private lateinit var resView: TextView
     private lateinit var clockView: TextView
+    /** 磁力播放时的下载速度（只在缓冲时出现） */
+    private lateinit var speedView: TextView
     /** 手机没有菜单键，控制条出现时给一个字幕入口 */
     private var subBtn: TextView? = null
     /** 控制条中间那排的切集按钮（Media3 的 prev/next 因单 MediaItem 被隐藏，自己插两个） */
@@ -305,6 +307,21 @@ class PlayerActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
             ).apply { bottomMargin = dp(104) },
+        )
+
+        // 磁力播放黑屏转圈时贴一行下载速度，放在左下角，不跟居中提示抢位置
+        speedView = overlayLabel("").apply {
+            textSize = 14f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            visibility = View.GONE
+        }
+        root.addView(
+            speedView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START,
+            ).apply { bottomMargin = dp(104); marginStart = dp(24) },
         )
 
         // 控制条 inflate 完再插切集按钮；Media3 的 prev/next 因单 MediaItem 被隐藏，
@@ -761,7 +778,11 @@ class PlayerActivity : AppCompatActivity() {
         player = p
         playerView.player = p
 
-        val saved = if (progId.isNotBlank()) PlayProgress.get(this, progId) else 0L
+        val saved =
+            MagnetPlayback.startPosition(
+                url,
+                if (progId.isNotBlank()) PlayProgress.get(this, progId) else 0L,
+            )
         val l = object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
                 if (g != gen) return
@@ -828,6 +849,7 @@ class PlayerActivity : AppCompatActivity() {
         resView.text = ""
         playerView.post { patchStrayTitle() }
         playerView.postDelayed({ patchStrayTitle() }, 600)
+        startMagnetTick()
         showTitle()
         Trace.i(TAG, "open gen=$g ${net.url.take(120)} headers=$finalHeaders saved=$saved")
     }
@@ -842,6 +864,30 @@ class PlayerActivity : AppCompatActivity() {
 
     private val hideTitle = Runnable { titleView.visibility = View.GONE }
     private val hideHint = Runnable { hintView.visibility = View.GONE }
+
+    /**
+     * 磁力播放时每秒刷一次下载速度。只在缓冲（黑屏转圈）时显示，
+     * 播起来就收掉；外面本来的一层转圈是 Media3 的缓冲指示器。
+     */
+    private val magnetTick = object : Runnable {
+        override fun run() {
+            val p = player
+            val live = MagnetPlayback.speedOf(url)
+            if (p == null || live == null || p.playbackState != Player.STATE_BUFFERING) {
+                speedView.visibility = View.GONE
+            } else {
+                speedView.text = MagnetPlayback.speedText(live)
+                speedView.visibility = View.VISIBLE
+            }
+            clockHandler.postDelayed(this, 1_000)
+        }
+    }
+
+    private fun startMagnetTick() {
+        if (!MagnetPlayback.isMagnetUrl(url)) return
+        clockHandler.removeCallbacks(magnetTick)
+        clockHandler.post(magnetTick)
+    }
 
     private fun showTitle() {
         titleView.visibility = View.VISIBLE
@@ -1048,6 +1094,7 @@ class PlayerActivity : AppCompatActivity() {
     override fun onDestroy() {
         saveProgress()
         clockHandler.removeCallbacks(clockTick)
+        clockHandler.removeCallbacks(magnetTick)
         releasePlayer()
         // 磁力会话跟着播放页走：停引擎、删这次下载的缓存
         MagnetPlayback.stop()
