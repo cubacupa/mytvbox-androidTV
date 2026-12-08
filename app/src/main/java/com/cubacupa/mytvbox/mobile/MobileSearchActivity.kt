@@ -17,6 +17,7 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import coil.load
+import com.cubacupa.mytvbox.BgmSites
 import com.cubacupa.mytvbox.DoubanStore
 import com.cubacupa.mytvbox.KazumiApi
 import com.cubacupa.mytvbox.NetUrl
@@ -45,8 +46,13 @@ class MobileSearchActivity : AppCompatActivity() {
     private lateinit var status: TextView
     private lateinit var grid: RecyclerView
     private lateinit var empty: TextView
-    private lateinit var siteBtn: TextView
+    /** 站点筛选胶囊：左侧文字 + 右侧下拉箭头，整体可点 */
+    private lateinit var sitePick: LinearLayout
+    private lateinit var siteLabel: TextView
+    private lateinit var siteArrow: ImageView
     private var siteKey = ""
+    /** 番剧搜索：池子只有番剧站，历史单独一份 */
+    private var bgm = false
     private var job: Job? = null
     /** 每次搜索单独一套站点任务的作用域；页面不等它，换关键词 / 退出页面整批丢掉 */
     private var worker: CoroutineScope? = null
@@ -55,8 +61,15 @@ class MobileSearchActivity : AppCompatActivity() {
     private val repo by lazy { MobileRepo(this) }
     private val adapter = ResultAdapter(
         { openDetail(it) },
-        { v -> siteOfVod[v]?.let { key -> repo.sites.firstOrNull { it.key == key }?.name }.orEmpty() },
+        { v -> siteOfVod[v]?.let { key -> sites().firstOrNull { it.key == key }?.name }.orEmpty() },
     )
+
+    /** 两个池子互不相交：番剧搜索只认规则站，点播搜索只认采集/蜘蛛站 */
+    private fun sites(): List<Site> = if (bgm) BgmSites.all(this) else repo.sites
+
+    private fun currentSite(): Site? = if (bgm) BgmSites.current(this) else repo.current
+
+    private fun histNs(): String = if (bgm) "bgm" else ""
 
     /** 豆瓣分数/海报异步补回后刷新卡片 */
     private val doubanListener: () -> Unit = { adapter.refreshDouban() }
@@ -66,19 +79,26 @@ class MobileSearchActivity : AppCompatActivity() {
         private const val AGG_CONCURRENCY = 8
         /** 聚合总预算，到点收网 */
         private const val AGG_BUDGET = 30_000L
-        fun open(ctx: Context, siteKey: String = "") {
-            ctx.startActivity(Intent(ctx, MobileSearchActivity::class.java).putExtra("siteKey", siteKey))
+        const val EXTRA_BGM = "bgm_mode"
+
+        fun open(ctx: Context, siteKey: String = "", bgm: Boolean = false) {
+            ctx.startActivity(
+                Intent(ctx, MobileSearchActivity::class.java)
+                    .putExtra("siteKey", siteKey)
+                    .putExtra(EXTRA_BGM, bgm),
+            )
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         siteKey = intent.getStringExtra("siteKey").orEmpty()
+        bgm = intent.getBooleanExtra(EXTRA_BGM, false)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(MUi.color(this@MobileSearchActivity, R.color.m_bg))
         }
-        root.addView(MUi.header(this, "搜索", back = { finish() }))
+        root.addView(MUi.header(this, if (bgm) "番剧搜索" else "搜索", back = { finish() }))
 
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -116,14 +136,30 @@ class MobileSearchActivity : AppCompatActivity() {
         row.addView(go)
         root.addView(row)
 
-        siteBtn = MUi.text(this, "站点：全部", 12f, R.color.m_text_2).apply {
-            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply {
-                setMargins(MUi.dp(this@MobileSearchActivity, 16), MUi.dp(this@MobileSearchActivity, 10), 0, 0)
+        val dp = { v: Int -> MUi.dp(this@MobileSearchActivity, v) }
+        // 站点筛选：做成一颗实心胶囊按钮（有边框、有箭头、按下有水波纹），
+        // 而不是一行灰字——灰字看着像标签，用户不知道能点。
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, dp(36)).apply {
+                setMargins(dp(14), dp(10), dp(14), 0)
             }
+            setPadding(dp(14), 0, dp(10), 0)
             isClickable = true
             setOnClickListener { showSitePicker() }
         }
-        root.addView(siteBtn)
+        siteLabel = MUi.text(this, "", 13f, R.color.m_text_2).apply { maxLines = 1 }
+        chipRow.addView(siteLabel)
+        siteArrow = ImageView(this).apply {
+            setImageResource(R.drawable.ic_arrow_down)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginStart = dp(3) }
+        }
+        chipRow.addView(siteArrow)
+        sitePick = chipRow
+        root.addView(chipRow)
+        refreshSiteChip()
 
         root.addView(MUi.text(this, "搜索历史", 12f, R.color.m_text_3).apply {
             layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply {
@@ -162,20 +198,16 @@ class MobileSearchActivity : AppCompatActivity() {
         root.addView(wrap)
         setContentView(root)
 
-        repo.load()
+        if (!bgm) repo.load()
         // 没指定站点就是「全部站点」：标签必须和实际搜索范围一致，不能标着全部只搜当前站
-        fun syncSiteLabel() {
-            siteBtn.text = if (siteKey.isBlank()) "站点：全部"
-            else "站点：${repo.sites.firstOrNull { it.key == siteKey }?.name ?: "全部"}"
-        }
-        repo.onReady = { syncSiteLabel() }
-        syncSiteLabel()
+        repo.onReady = { refreshSiteChip() }
+        refreshSiteChip()
         DoubanStore.addListener(doubanListener)
     }
 
     private fun renderHistory() {
         historyFlow.removeAllViews()
-        val words = SearchHistory.load(this)
+        val words = SearchHistory.load(this, histNs())
         if (words.isEmpty()) {
             historyFlow.addView(MUi.text(this, "暂无", 12f, R.color.m_text_3))
             return
@@ -185,46 +217,144 @@ class MobileSearchActivity : AppCompatActivity() {
             historyFlow.addView(chip)
         }
         historyFlow.addView(MUi.chip(this, "清空") {
-            SearchHistory.clear(this)
+            SearchHistory.clear(this, histNs())
             renderHistory()
         })
     }
 
+    /** 胶囊状态：选定具体站时整颗变橙底橙边，跟搜索页其它 chip 同一套语言 */
+    private fun refreshSiteChip() {
+        if (!::sitePick.isInitialized) return
+        val unit = if (bgm) "番剧站" else "站点"
+        val hit = sites().firstOrNull { it.key == siteKey }
+        val on = siteKey.isNotBlank() && hit != null
+        siteLabel.text = "$unit：${hit?.name ?: "全部"}"
+        siteLabel.setTextColor(MUi.color(this, if (on) R.color.m_accent else R.color.m_text_2))
+        sitePick.background = MUi.ripple(
+            this,
+            MUi.round(
+                this,
+                MUi.color(this, if (on) R.color.m_accent_soft else R.color.m_surface),
+                18,
+                MUi.color(this, if (on) R.color.m_accent else R.color.m_line),
+            ),
+        )
+        siteArrow.imageTintList = android.content.res.ColorStateList.valueOf(
+            MUi.color(this, if (on) R.color.m_accent else R.color.m_text_3),
+        )
+    }
+
     private fun showSitePicker() {
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        box.addView(MUi.text(this, "搜索范围", 16f, R.color.m_text, bold = true).apply {
-            layoutParams = LinearLayout.LayoutParams(MUi.WRAP, MUi.WRAP).apply { bottomMargin = MUi.dp(this@MobileSearchActivity, 10) }
+        val ctx = this
+        val dp = { v: Int -> MUi.dp(ctx, v) }
+        lateinit var sheet: FrameLayout
+        fun dismiss() { (sheet.parent as? android.view.ViewGroup)?.removeView(sheet) }
+
+        val panel = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+
+        // 抓手条：告诉用户这是可以往下拖/点遮罩关掉的面板
+        panel.addView(View(ctx).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = dp(10)
+            }
+            background = MUi.round(ctx, MUi.color(ctx, R.color.m_line), 2)
         })
-        fun item(label: String, key: String) {
-            box.addView(MUi.text(this, label, 15f,
-                if (key == siteKey) R.color.m_accent else R.color.m_text).apply {
-                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, MUi.dp(this@MobileSearchActivity, 46))
-                gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                isClickable = true
-                setOnClickListener {
-                    siteKey = key
-                    siteBtn.text = if (key.isBlank()) "站点：全部" else "站点：$label"
-                    (parent?.parent as? View)?.let { (it.parent as? android.view.ViewGroup)?.removeView(it) }
-                }
-            })
+
+        val head = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(8), dp(14), dp(10))
         }
-        item("全部站点", "")
-        repo.sites.take(20).forEach { item(it.name, it.key) }
-        val sheet = MUi.bottomSheet(this, box)
-        (window.decorView as? android.view.ViewGroup)?.addView(sheet, android.widget.FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH))
+        head.addView(MUi.text(ctx, "搜索范围", 16f, R.color.m_text, bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
+        })
+        head.addView(MUi.text(ctx, "关闭", 13f, R.color.m_accent).apply {
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = MUi.ripple(ctx, MUi.round(ctx, MUi.color(ctx, R.color.m_accent_soft), 14))
+            isClickable = true
+            setOnClickListener { dismiss() }
+        })
+        panel.addView(head)
+        panel.addView(MUi.divider(ctx).apply {
+            (layoutParams as LinearLayout.LayoutParams).apply { leftMargin = dp(18); rightMargin = dp(18) }
+        })
+
+        val list = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(6), dp(8), dp(26))
+        }
+        fun addRow(label: String, key: String) {
+            val on = key == siteKey
+            val fill = if (on) MUi.color(ctx, R.color.m_accent_soft) else android.graphics.Color.TRANSPARENT
+            val row = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(MUi.MATCH, dp(50))
+                setPadding(dp(14), 0, dp(14), 0)
+                background = MUi.ripple(ctx, MUi.round(ctx, fill, 12))
+                isClickable = true
+            }
+            row.addView(
+                MUi.text(ctx, label, 15f, if (on) R.color.m_accent else R.color.m_text, bold = on).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
+                    maxLines = 1
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                },
+            )
+            row.addView(MUi.text(ctx, "✓", 14f, R.color.m_accent, bold = true).apply {
+                visibility = if (on) View.VISIBLE else View.INVISIBLE
+            })
+            row.setOnClickListener {
+                siteKey = key
+                refreshSiteChip()
+                dismiss()
+            }
+            list.addView(row)
+        }
+        addRow(if (bgm) "全部番剧站" else "全部站点", "")
+        val siteList = sites()
+        siteList.forEach { addRow(it.name, it.key) }
+
+        // 高度自己算，不靠测量：菜单最多占屏高 45%，且必须落在整行边界上，
+        // 否则底部会把一行切成半截；站少时按内容收窄，不留大片空白。
+        val rowH = dp(50)
+        val padTop = dp(6)
+        val padBottom = dp(26)
+        val contentH = padTop + (1 + siteList.size) * rowH + padBottom
+        val shownRows = (((resources.displayMetrics.heightPixels * 0.45f).toInt() - padTop) / rowH)
+            .coerceAtLeast(3)
+        val scrollH = minOf(contentH, padTop + shownRows * rowH)
+
+        val scroll = android.widget.ScrollView(ctx).apply {
+            isVerticalScrollBarEnabled = false
+            addView(list, LinearLayout.LayoutParams(MUi.MATCH, MUi.WRAP))
+        }
+        panel.addView(scroll, LinearLayout.LayoutParams(MUi.MATCH, scrollH))
+        MUi.bottomInset(panel)
+        // 面板高度跟着列表走，别被 FrameLayout 默认的 MATCH_PARENT 撑满全屏
+        panel.layoutParams = FrameLayout.LayoutParams(MUi.MATCH, MUi.WRAP)
+
+        sheet = MUi.bottomSheet(ctx, panel)
+        (window.decorView as? android.view.ViewGroup)
+            ?.addView(sheet, FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH))
     }
 
     private fun doSearch() {
         val key = input.text.toString().trim()
         if (key.isBlank()) { Toast.makeText(this, "请输入片名", Toast.LENGTH_SHORT).show(); return }
-        SearchHistory.add(this, key)
+        SearchHistory.add(this, key, histNs())
         renderHistory()
 
         // 「全部站点」= 真的全部：当前站排最前（最可能是这部片的来源），纯 XPath 规则站太慢，跳过
-        val pool = repo.sites.filter {
+        val pool = sites().filter {
             it.searchable && !(KazumiApi.isKazumi(it) && KazumiApi.ruleOf(it)?.isWebSearch == true)
         }
-        val cur = repo.current?.takeIf { s -> pool.any { it.key == s.key } }
+        if (pool.isEmpty() && siteKey.isBlank()) {
+            status.text = if (bgm) "还没有番剧站：「我的 → 设置 → 番剧源」导入一条规则" else "没有可用的资源站"
+            return
+        }
+        val cur = currentSite()?.takeIf { s -> pool.any { it.key == s.key } }
         val targets = if (siteKey.isBlank()) {
             listOfNotNull(cur) + pool.filter { it.key != cur?.key }
         } else {
@@ -249,7 +379,7 @@ class MobileSearchActivity : AppCompatActivity() {
             scope.launch {
                 gate.acquire()
                 try {
-                    val ext = when (val p = SiteProbe.check(site)) {
+                    val ext = if (bgm) site.ext else when (val p = SiteProbe.check(site)) {
                         is SiteProbe.Result.Dead -> { chan.send(site to null); return@launch }
                         is SiteProbe.Result.Live -> p.ext
                         SiteProbe.Result.None -> site.ext
@@ -297,6 +427,7 @@ class MobileSearchActivity : AppCompatActivity() {
     }
 
     private suspend fun searchOne(site: Site, key: String, ext: String?): List<Vod> = when {
+        bgm -> KazumiApi.search(this, site, key)
         site.spiderClass != null && ext != null && ext != site.ext -> {
             // 探活筛过镜像的站，按活着的镜像重拼一次 search
             val copy = site.copy(ext = ext)
@@ -307,9 +438,9 @@ class MobileSearchActivity : AppCompatActivity() {
 
     private fun openDetail(v: Vod) {
         val want = siteOfVod[v] ?: siteKey
-        val s = repo.sites.firstOrNull { it.key == want } ?: repo.current
+        val s = sites().firstOrNull { it.key == want } ?: currentSite()
         if (s == null) { Toast.makeText(this, "未找到站点", Toast.LENGTH_SHORT).show(); return }
-        MobileDetailActivity.open(this, s, v, repo.config)
+        MobileDetailActivity.open(this, s, v, if (bgm) null else repo.config)
     }
 
     override fun onDestroy() {

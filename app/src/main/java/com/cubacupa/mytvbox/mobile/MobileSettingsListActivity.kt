@@ -13,12 +13,14 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.widget.NestedScrollView
 import androidx.lifecycle.lifecycleScope
+import com.cubacupa.mytvbox.BgmSites
 import com.cubacupa.mytvbox.BuiltinDefault
 import com.cubacupa.mytvbox.ConfigRepository
 import com.cubacupa.mytvbox.KazumiStore
 import com.cubacupa.mytvbox.MySitesStore
 import com.cubacupa.mytvbox.NetDiskLogin
 import com.cubacupa.mytvbox.R
+import com.cubacupa.mytvbox.Site
 import kotlinx.coroutines.launch
 
 /**
@@ -428,6 +430,19 @@ class MobileSettingsListActivity : AppCompatActivity() {
                 lifecycleScope.launch {
                     val r = runCatching { KazumiStore.import(this@MobileSettingsListActivity, raw) }
                     importing = false
+                    // 导入即入番剧站池并切过去；顺手销墓碑，避免同名站被旧删除记录挡住
+                    r.getOrNull()?.getOrNull()?.let { imp ->
+                        val s = Site(
+                            key = imp.site.key,
+                            name = imp.site.name,
+                            type = 9,
+                            api = imp.site.api,
+                            searchable = true,
+                            ext = imp.site.ext,
+                        )
+                        BgmSites.revive(this@MobileSettingsListActivity, s)
+                        BgmSites.select(this@MobileSettingsListActivity, s)
+                    }
                     val msg = r.fold({ "规则已导入" }, { "导入失败：${it.message}" })
                     Toast.makeText(this@MobileSettingsListActivity, msg, Toast.LENGTH_SHORT).show()
                     renderRules()
@@ -437,27 +452,41 @@ class MobileSettingsListActivity : AppCompatActivity() {
         card.addView(btn)
         body.addView(card)
 
-        val rules = KazumiStore.list(this)
+        val sites = BgmSites.all(this)
         val listCard = listCard()
-        if (rules.isEmpty()) {
-            listCard.addView(MUi.text(this, "还没有规则", 12f, R.color.m_text_3).apply {
+        if (sites.isEmpty()) {
+            listCard.addView(MUi.text(this, "还没有番剧站", 12f, R.color.m_text_3).apply {
                 setPadding(MUi.dp(this@MobileSettingsListActivity, 10), MUi.dp(this@MobileSettingsListActivity, 8),
                     MUi.dp(this@MobileSettingsListActivity, 10), MUi.dp(this@MobileSettingsListActivity, 8))
             })
         } else {
-            rules.forEach { r ->
+            sites.forEach { s ->
                 val row = rowBox()
-                row.addView(MUi.text(this, r.name, 13f, R.color.m_text).apply {
+                row.addView(MUi.text(this, s.name, 13f, R.color.m_text).apply {
                     layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
                     isSingleLine = true
                     ellipsize = TextUtils.TruncateAt.END
                 })
                 row.addView(chip("删除", false, danger = true) {
-                    KazumiStore.remove(this@MobileSettingsListActivity, r.key)
+                    BgmSites.remove(this@MobileSettingsListActivity, s)
                     renderRules()
                 })
                 listCard.addView(row)
             }
+        }
+        // 删除会留墓碑，不然下次载入配置又长回来；这里是唯一恢复出口
+        val gone = BgmSites.goneCount(this)
+        if (gone > 0) {
+            val row = rowBox()
+            row.addView(MUi.text(this, "恢复已删除的 $gone 个", 12f, R.color.m_accent).apply {
+                layoutParams = LinearLayout.LayoutParams(0, MUi.WRAP, 1f)
+                isClickable = true
+                setOnClickListener {
+                    BgmSites.restoreAll(this@MobileSettingsListActivity)
+                    renderRules()
+                }
+            })
+            listCard.addView(row)
         }
         body.addView(listCard)
     }

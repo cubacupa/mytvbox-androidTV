@@ -199,7 +199,7 @@ class VodMarkActivity : AppCompatActivity() {
     private fun openDetail(mark: VodMark) {
         val cfg = ConfigRepository.cachedConfig(this)
         val site = cfg?.sites?.firstOrNull { it.key == mark.siteKey }
-            ?: KazumiApi.sites(this).firstOrNull { it.key == mark.siteKey }
+            ?: BgmSites.all(this).firstOrNull { it.key == mark.siteKey }
         if (site == null) {
             val from = mark.configName.ifBlank { "未知接口" }
             Toast.makeText(this, "这条记录来自「$from」，当前配置里没有它的站点", Toast.LENGTH_SHORT).show()

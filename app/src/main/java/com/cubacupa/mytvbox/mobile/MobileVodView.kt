@@ -658,9 +658,17 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
 
 
 /** 2 列海报适配器 */
-private class VodGridAdapter(private val onClick: (Vod) -> Unit) : RecyclerView.Adapter<VodGridAdapter.VH>() {
+internal class VodGridAdapter(private val onClick: (Vod) -> Unit) : RecyclerView.Adapter<VodGridAdapter.VH>() {
     private val items = mutableListOf<Vod>()
     fun submit(list: List<Vod>) { items.clear(); items += list; notifyDataSetChanged() }
+
+    /** 翻页追加：不动已显示的项，避免整屏重绑 */
+    fun append(list: List<Vod>) {
+        if (list.isEmpty()) return
+        val start = items.size
+        items += list
+        notifyItemRangeInserted(start, list.size)
+    }
     /** 只重绑可见项，评分/海报补全后刷新角标 */
     fun refreshDouban() { notifyItemRangeChanged(0, items.size) }
 

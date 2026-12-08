@@ -48,6 +48,7 @@
         <activity android:name=".LivePlayerActivity" android:exported="false" />
         <activity android:name=".RadioActivity" android:exported="false" />
         <activity android:name=".VodMarkActivity" android:exported="false" />
+        <activity android:name=".BangumiActivity" android:exported="false" />
         <activity android:name=".SearchActivity" android:exported="false" />
         <activity android:name=".AboutActivity" android:exported="false" />
         <activity android:name=".LicensesActivity" android:exported="false" />

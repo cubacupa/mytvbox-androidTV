@@ -365,8 +365,18 @@ class SettingsActivity : AppCompatActivity() {
                 r.onSuccess {
                     kzStatus.text = it.message
                     kzInput.setText("")
-                    // 加完直接设为当前站点：返回主页就落在这条规则上
-                    ConfigRepository.saveSiteKey(this@SettingsActivity, it.site.key)
+                    // 手动导入的规则直接进番剧站池并设为当前番剧站；
+                    // 顺手销墓碑，否则同名站会被之前的删除记录挡在外面
+                    val s = Site(
+                        key = it.site.key,
+                        name = it.site.name,
+                        type = 9,
+                        api = it.site.api,
+                        searchable = true,
+                        ext = it.site.ext,
+                    )
+                    BgmSites.revive(this@SettingsActivity, s)
+                    BgmSites.select(this@SettingsActivity, s)
                     setResult(RESULT_RELOAD)
                     renderKazumi()
                 }.onFailure {
@@ -378,29 +388,45 @@ class SettingsActivity : AppCompatActivity() {
 
     private fun renderKazumi() {
         kzList.removeAllViews()
-        val rules = KazumiStore.list(this)
-        if (rules.isEmpty()) {
+        val sites = BgmSites.all(this)
+        if (sites.isEmpty()) {
             kzList.addView(TextView(this).apply {
-                text = "还没有导入 Kazumi 规则"
+                text = "还没有番剧站，导入一条 Kazumi 规则或载入带规则站的接口"
                 textSize = 12f
                 setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.text_faint))
                 setPadding(0, dp(4), 0, 0)
             })
-            return
         }
-        rules.forEach { r ->
+        sites.forEach { s ->
             val row = layoutInflater.inflate(R.layout.item_saved, kzList, false)
-            row.findViewById<TextView>(R.id.savedName).text = r.name
-            row.findViewById<TextView>(R.id.savedUrl).text = r.host
+            row.findViewById<TextView>(R.id.savedName).text = s.name
+            row.findViewById<TextView>(R.id.savedUrl).text = s.api.removePrefix("kazumi://")
             val del = row.findViewById<TextView>(R.id.savedDel)
             del.text = "删除"
             del.setOnClickListener {
-                KazumiStore.remove(this, r.key)
-                kzStatus.text = "已删除「${r.name}」"
+                BgmSites.remove(this, s)
+                kzStatus.text = "已删除「${s.name}」"
                 setResult(RESULT_RELOAD)
                 renderKazumi()
             }
             kzList.addView(row)
+        }
+        // 删掉的站会记墓碑，否则下次载入配置又长回来；这里是唯一恢复出口
+        val gone = BgmSites.goneCount(this)
+        if (gone > 0) {
+            kzList.addView(TextView(this).apply {
+                text = "恢复已删除的 $gone 个"
+                textSize = 12f
+                setTextColor(ContextCompat.getColor(this@SettingsActivity, R.color.accent))
+                setPadding(0, dp(6), 0, 0)
+                isClickable = true
+                setOnClickListener {
+                    BgmSites.restoreAll(this@SettingsActivity)
+                    kzStatus.text = "已恢复 $gone 个番剧站"
+                    setResult(RESULT_RELOAD)
+                    renderKazumi()
+                }
+            })
         }
     }
 

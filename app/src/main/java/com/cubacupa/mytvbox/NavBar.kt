@@ -26,6 +26,7 @@ object NavBar {
     const val SETTINGS = 3
     const val FAV = 4
     const val HISTORY = 5
+    const val BGM = 6
     const val ABOUT = 7
 
     /**
@@ -100,6 +101,7 @@ object NavBar {
         // 收藏 / 历史紧跟在点播下面；设置继续压在栏底
         val items = listOf(
             Triple("点播", R.drawable.ic_nav_vod, VOD),
+            Triple("番剧", R.drawable.ic_nav_bgm, BGM),
             Triple("收藏", R.drawable.ic_nav_fav, FAV),
             Triple("记录", R.drawable.ic_nav_hist, HISTORY),
             Triple("直播", R.drawable.ic_nav_live, LIVE),
@@ -130,6 +132,7 @@ object NavBar {
                 // 主页不能 finish：它是 singleTask 的根，设置页要靠它接 ActivityResult。
                 val keepHost = host is MainActivity
                 when (idx) {
+                    BGM -> BangumiActivity.open(host)
                     VOD -> if (host !is MainActivity) {
                         // 主页是 singleTask：直接起它会自动 finish 掉上面所有页面，
                         // 不能用 finish()——那只是返回上一页，从电台/设置进不去点播。
@@ -160,7 +163,7 @@ object NavBar {
 
         // 显式上下焦点链，跳过电台和设置之间的占位：
         // 点播↔收藏↔记录↔直播↔电台↔设置。
-        val order = listOf(VOD, FAV, HISTORY, LIVE, RADIO, SETTINGS, ABOUT)
+        val order = listOf(VOD, BGM, FAV, HISTORY, LIVE, RADIO, SETTINGS, ABOUT)
         for (i in order.indices) {
             if (i > 0) views[order[i]]!!.nextFocusUpId = views[order[i - 1]]!!.id
             if (i < order.lastIndex) views[order[i]]!!.nextFocusDownId = views[order[i + 1]]!!.id

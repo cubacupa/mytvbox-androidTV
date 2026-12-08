@@ -41,7 +41,16 @@ class SearchActivity : AppCompatActivity() {
         private const val AGG_CONCURRENCY = 8
         /** 聚合总预算，到点收网 */
         private const val AGG_BUDGET = 30_000L
-        fun open(ctx: Context) = ctx.startActivity(Intent(ctx, SearchActivity::class.java))
+        private const val EXTRA_BGM = "bgm_mode"
+
+        /**
+         * bgm=true 进的是番剧搜索：范围只有番剧站（type=9），历史也单独一份。
+         * 点播聚合里一个规则站都没有，两个入口不能共用同一个池子。
+         */
+        fun open(ctx: Context, bgm: Boolean = false) =
+            ctx.startActivity(
+                Intent(ctx, SearchActivity::class.java).putExtra(EXTRA_BGM, bgm),
+            )
     }
 
     private lateinit var navBar: LinearLayout
@@ -65,6 +74,9 @@ class SearchActivity : AppCompatActivity() {
     /** 每次搜索单独一套站点任务的作用域，页面不等它，换关键词 / 退出页面时整批丢掉 */
     private var worker: CoroutineScope? = null
     private var agg = false
+    private var bgm = false
+    /** 番剧搜索的历史单独存，命名空间跟着模式走 */
+    private var histNs = ""
     private var history: List<String> = emptyList()
     private var currentSite: Site? = null
     private var confirmClear = false
@@ -85,10 +97,14 @@ class SearchActivity : AppCompatActivity() {
         grid = findViewById(R.id.searchGrid)
         empty = findViewById(R.id.searchEmpty)
 
+        bgm = intent.getBooleanExtra(EXTRA_BGM, false)
+        histNs = if (bgm) "bgm" else ""
+        // 番剧站通常就一两个，默认直接聚合，省得再点一次
+        agg = bgm
         SpiderEngine.bind(this)
         DoubanStore.init(this)
         DoubanStore.addListener(doubanListener)
-        NavBar.build(this, navBar, NavBar.VOD)
+        NavBar.build(this, navBar, if (bgm) NavBar.BGM else NavBar.VOD)
 
         adapter = VodAdapter(onClick = { v -> openDetail(v) }, siteNameOf = { siteOfVod[it]?.name.orEmpty() })
         grid.layoutManager = GridLayoutManager(this, 4)
@@ -122,22 +138,24 @@ class SearchActivity : AppCompatActivity() {
         historyFlow.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> tuneHistoryFocus() }
 
         currentSite = resolveSite()
-        history = SearchHistory.load(this)
+        history = SearchHistory.load(this, histNs)
         renderAgg()
         renderHistory()
         input.post { input.requestFocus() }
     }
 
-    /** 站点列表口径和主页一致：配置里的 spider / CMS 站 + Kazumi 规则站 */
+    /** 两个池子互不相交：点播只认采集/蜘蛛站，番剧只认规则站（type=9） */
     private fun usableSites(): List<Site> {
+        if (bgm) return BgmSites.all(this)
         val cfg = ConfigRepository.cachedConfig(this)
-        val base = cfg?.sites?.filter {
+        return cfg?.sites?.filter {
             it.searchable && ((it.isSpider && it.spiderClass != null) || CmsApi.isCms(it))
         }.orEmpty()
-        return base + KazumiApi.sites(this)
     }
 
     private fun resolveSite(): Site? {
+        // 番剧的「当前站」是 bgm_key 那一份，不是点播的 site_key
+        if (bgm) return BgmSites.current(this)
         val sites = usableSites()
         val saved = ConfigRepository.getSiteKey(this)
         return sites.firstOrNull { it.key == saved } ?: sites.firstOrNull()
@@ -150,7 +168,8 @@ class SearchActivity : AppCompatActivity() {
         aggBtn.setTextColor(ContextCompat.getColor(
             this, if (on) R.color.on_accent else R.color.text_body,
         ))
-        siteChip.text = if (on) "聚合全部 ${usableSites().size} 个站点" else currentSite?.name ?: "未选站点"
+        val unit = if (bgm) "番剧站" else "站点"
+        siteChip.text = if (on) "聚合全部 ${usableSites().size} 个$unit" else currentSite?.name ?: "未选站点"
     }
 
     private fun onClearHistory() {
@@ -170,7 +189,7 @@ class SearchActivity : AppCompatActivity() {
         confirmClear = false
         clearBtn.text = "清空历史"
         clearBtn.setTextColor(ContextCompat.getColor(this, R.color.text_dim))
-        SearchHistory.clear(this)
+        SearchHistory.clear(this, histNs)
         history = emptyList()
         renderHistory()
         input.requestFocus()
@@ -240,11 +259,15 @@ class SearchActivity : AppCompatActivity() {
             return
         }
         // 每次都写历史，失败 / 零结果也一样；写完清空输入框，关键词只在 chip 里留一份
-        history = SearchHistory.add(this, wd)
+        history = SearchHistory.add(this, wd, histNs)
         renderHistory()
         input.setText("")
 
         val sites = usableSites()
+        if (sites.isEmpty()) {
+            status.text = if (bgm) "还没有番剧站：设置 → 番剧源，导入一条规则" else "没有可用的资源站"
+            return
+        }
         if (!agg && currentSite == null) {
             status.text = "没有可用的资源站"
             return
@@ -271,7 +294,7 @@ class SearchActivity : AppCompatActivity() {
         siteOfVod.clear()
         adapter.submit(emptyList())
         empty.visibility = View.GONE
-        if (agg) siteChip.text = "聚合全部 ${targets.size} 个站点"
+        if (agg) siteChip.text = "聚合全部 ${targets.size} 个${if (bgm) "番剧站" else "站点"}"
         status.text = if (agg) "搜索中…（0/${targets.size} 站）" else "【${targets[0].name}】搜索 $wd…"
 
         // 站点任务 → 页面：谁先回来先算谁，用通道而不是序号，慢站不堵后面
@@ -282,7 +305,8 @@ class SearchActivity : AppCompatActivity() {
                 gate.acquire()
                 try {
                     val t0 = System.currentTimeMillis()
-                    val list = when (val p = SiteProbe.check(site)) {
+                    // 番剧站是规则站，没有镜像可探，直接发请求
+                    val list = if (bgm) searchOne(site, wd, site.ext) else when (val p = SiteProbe.check(site)) {
                         is SiteProbe.Result.Dead -> { chan.send(Hit(site, null, 0, "镜像都连不上")); return@launch }
                         is SiteProbe.Result.Live -> searchOne(site, wd, p.ext)
                         SiteProbe.Result.None -> searchOne(site, wd, site.ext)
@@ -380,7 +404,7 @@ class SearchActivity : AppCompatActivity() {
     private fun openDetail(vod: Vod) {
         val key = siteOfVod[vod]?.key ?: currentSite?.key ?: return
         val cfg = ConfigRepository.cachedConfig(this)
-        val pool = cfg?.sites.orEmpty() + KazumiApi.sites(this)
+        val pool = if (bgm) BgmSites.all(this) else cfg?.sites.orEmpty()
         val site = pool.firstOrNull { it.key == key } ?: return
         DetailActivity.open(this, cfg, site, vod)
     }

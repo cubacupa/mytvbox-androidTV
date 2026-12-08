@@ -44,16 +44,9 @@ internal class MobileRepo(private val activity: AppCompatActivity) {
                 val r = ConfigRepository.load(activity)
                 if (my != seq) return@launch
                 if (r.isFailure) {
-                    val kz = KazumiApi.sites(activity)
-                    if (kz.isEmpty()) {
-                        onState("配置加载失败：${r.exceptionOrNull()?.message ?: "未知错误"}")
-                        onReady()
-                        return@launch
-                    }
-                    sites = kz
-                    current = restore(kz)
-                    source = "Kazumi"
-                    onState("Kazumi 规则站 · ${kz.size} 个")
+                    sites = emptyList()
+                    current = null
+                    onState("配置加载失败：${r.exceptionOrNull()?.message ?: "未知错误"}")
                     onReady()
                     return@launch
                 }
@@ -99,9 +92,10 @@ internal class MobileRepo(private val activity: AppCompatActivity) {
     private fun applyConfig(cfg: TvConfig, src: String) {
         config = cfg
         source = src
+        // 规则站归番剧页，点播站列表里不混（不然换接口后点播页会多一串空壳站）
         sites = cfg.sites.filter {
             (it.isSpider && it.spiderClass != null) || CmsApi.isCms(it)
-        } + KazumiApi.sites(activity)
+        }
         current = restore(sites)
     }
 

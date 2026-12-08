@@ -401,13 +401,8 @@ class MainActivity : AppCompatActivity() {
             if (seq != loadSeq) return@launch
             if (r.isFailure) {
                 val msg = r.exceptionOrNull()?.message ?: "未知错误"
-                // 有 Kazumi 规则就先用规则站跑起来，别让用户对着空网格
-                if (openKazumiOnly()) {
-                    if (ConfigRepository.hasConfig(this@MainActivity)) {
-                        status.text = "配置加载失败：$msg · 已用 Kazumi 规则站"
-                    }
-                    return@launch
-                }
+                // 规则站已经分到番剧页，这里只提示一句，别再假装点播能用起来
+                if (openKazumiOnly()) return@launch
                 status.text = if (ConfigRepository.hasConfig(this@MainActivity)) {
                     "配置加载失败：$msg"
                 } else {
@@ -425,18 +420,17 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 只靠 Kazumi 规则站也能用：没有点播源、jar 也加载不了时走这条 */
+    /** 点播没有可用站点、但导过规则站时：告诉用户番剧在哪儿，不弹设置页 */
     private fun openKazumiOnly(): Boolean {
-        val kz = KazumiApi.sites(this)
-        if (kz.isEmpty()) return false
-        spiderSites = kz
-        val saved = getSharedPreferences("tvbox_cfg", MODE_PRIVATE).getString("site_key", null)
-        currentSite = kz.firstOrNull { it.key == saved } ?: kz[0]
+        // 规则站已经从点播链路里分出去了，这里只负责告诉用户去哪儿找
+        if (BgmSites.all(this).isEmpty()) return false
+        spiderSites = emptyList()
+        currentSite = null
         config = null
         lastSource = "Kazumi"
         updateSiteBtn()
-        status.text = "Kazumi 规则站 · ${kz.size} 个站点"
-        loadHome()
+        status.text = "点播没有可用站点；规则站都在「番剧」里"
+        loadingView.visibility = View.GONE
         return true
     }
 
@@ -445,10 +439,10 @@ class MainActivity : AppCompatActivity() {
             val cfg = TvConfig.parse(json)
             config = cfg
             lastSource = source
-            // 规则站和 spider 站混在一个列表里，切换站点的下拉里都能看到
+            // 点播只认采集/蜘蛛站：规则站（type=9）归番剧页，混进来只会多一串空壳站
             spiderSites = cfg.sites.filter {
                 (it.isSpider && it.spiderClass != null) || CmsApi.isCms(it)
-            } + KazumiApi.sites(this@MainActivity)
+            }
             status.text = "[$source] 可用站点 ${spiderSites.size} 个；正在下载 jar…"
             if (spiderSites.isEmpty()) {
                 status.text = "还没有站点 · 去设置里添加接口"

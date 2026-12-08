@@ -14,9 +14,12 @@ object SearchHistory {
     private const val KEY = "words"
     private const val MAX = 20
 
-    fun load(ctx: Context): List<String> = try {
+    /** 点播和番剧各存一份历史：搜「葬送的芙莉莲」不该跑到点播站的记录里 */
+    private fun keyOf(ns: String) = if (ns.isBlank()) KEY else "${KEY}_$ns"
+
+    fun load(ctx: Context, ns: String = ""): List<String> = try {
         val raw = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-            .getString(KEY, "").orEmpty()
+            .getString(keyOf(ns), "").orEmpty()
         if (raw.isBlank()) emptyList()
         else {
             val arr = JSONArray(raw)
@@ -35,20 +38,20 @@ object SearchHistory {
     }
 
     /** 返回写入后的最新列表，调用方拿它直接重绘历史栏 */
-    fun add(ctx: Context, word: String): List<String> {
+    fun add(ctx: Context, word: String, ns: String = ""): List<String> {
         val w = word.trim()
-        if (w.isEmpty()) return load(ctx)
-        val next = (listOf(w) + load(ctx).filter { it != w }).distinct().take(MAX)
-        save(ctx, next)
+        if (w.isEmpty()) return load(ctx, ns)
+        val next = (listOf(w) + load(ctx, ns).filter { it != w }).distinct().take(MAX)
+        save(ctx, next, ns)
         return next
     }
 
-    fun clear(ctx: Context) = save(ctx, emptyList())
+    fun clear(ctx: Context, ns: String = "") = save(ctx, emptyList(), ns)
 
-    private fun save(ctx: Context, words: List<String>) {
+    private fun save(ctx: Context, words: List<String>, ns: String = "") {
         val arr = JSONArray()
         words.forEach { arr.put(it) }
         ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit()
-            .putString(KEY, arr.toString()).apply()
+            .putString(keyOf(ns), arr.toString()).apply()
     }
 }

@@ -39,6 +39,7 @@ class MobileHomeActivity : AppCompatActivity() {
         setContentView(root)
 
         tabs += "点播" to { MobileVodView(this@MobileHomeActivity) }
+        tabs += "番剧" to { MobileBangumiView(this@MobileHomeActivity) }
         tabs += "直播" to { MobileLiveView(this@MobileHomeActivity) }
         tabs += "电台" to { MobileRadioView(this@MobileHomeActivity) }
         tabs += "我的" to { MobileProfileView(this@MobileHomeActivity) }
