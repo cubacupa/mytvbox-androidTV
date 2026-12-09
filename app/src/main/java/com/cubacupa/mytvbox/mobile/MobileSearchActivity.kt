@@ -72,7 +72,18 @@ class MobileSearchActivity : AppCompatActivity() {
     private fun histNs(): String = if (bgm) "bgm" else ""
 
     /** 豆瓣分数/海报异步补回后刷新卡片 */
-    private val doubanListener: () -> Unit = { adapter.refreshDouban() }
+    private var badgeJob: Runnable? = null
+    private val doubanListener: () -> Unit = {
+        // 豆瓣是一条一条补回来的，每条都刷就是连着闪；攒 250ms 只刷一次角标
+        if (badgeJob == null) {
+            val r = Runnable {
+                badgeJob = null
+                adapter.refreshDouban()
+            }
+            badgeJob = r
+            window.decorView.postDelayed(r, 250)
+        }
+    }
 
     companion object {
         /** 同时在跑几个站：手机核多，8 条车道足够铺满又不至于把站点打爆 */
@@ -188,6 +199,8 @@ class MobileSearchActivity : AppCompatActivity() {
             layoutManager = LinearLayoutManager(this@MobileSearchActivity)
             adapter = this@MobileSearchActivity.adapter
             setPadding(0, 0, 0, MUi.dp(this@MobileSearchActivity, 16))
+            // 同上：豆瓣补分触发的局部刷新不要走淡出淡入的变更动画
+            (itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
         }
         wrap.addView(grid, android.widget.FrameLayout.LayoutParams(MUi.MATCH, MUi.MATCH))
         empty = MUi.text(this, "", 14f, R.color.m_text_3).apply {
@@ -444,6 +457,8 @@ class MobileSearchActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        badgeJob?.let { window.decorView.removeCallbacks(it) }
+        badgeJob = null
         DoubanStore.removeListener(doubanListener)
         job?.cancel()
         worker?.cancel()
@@ -457,8 +472,12 @@ class MobileSearchActivity : AppCompatActivity() {
     ) : RecyclerView.Adapter<VH>() {
         private val items = mutableListOf<Vod>()
         fun submit(list: List<Vod>) { items.clear(); items += list; notifyDataSetChanged() }
-        /** 豆瓣分数/海报异步补回后，只重绑可见项 */
-        fun refreshDouban() { notifyItemRangeChanged(0, items.size) }
+        /**
+         * 豆瓣分数/海报异步补回后只刷角标。必须带 payload：
+         * 不带 payload 会走 RecyclerView 的变更动画（淡出淡入）并重新绑成新 holder，
+         * 海报被清空重下，结果列表会整屏闪。
+         */
+        fun refreshDouban() = notifyItemRangeChanged(0, items.size, PAYLOAD_BADGE)
 
 
         override fun onCreateViewHolder(parent: android.view.ViewGroup, viewType: Int): VH {
@@ -520,6 +539,23 @@ class MobileSearchActivity : AppCompatActivity() {
             return VH(row, poster, name, meta, source, score)
         }
 
+        /** 带 payload 只更新角标；海报本来没有、这次补到了才补一张 */
+        override fun onBindViewHolder(holder: VH, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isEmpty()) {
+                onBindViewHolder(holder, position)
+                return
+            }
+            val v = items[position]
+            bindScore(holder, v)
+            bindPoster(holder, v)
+        }
+
+        private fun bindScore(holder: VH, v: Vod) {
+            val s = DoubanStore.scoreOf(v)
+            if (s.isBlank()) holder.score.visibility = View.GONE
+            else { holder.score.text = s; holder.score.visibility = View.VISIBLE }
+        }
+
         override fun onBindViewHolder(holder: VH, position: Int) {
             val v = items[position]
             holder.name.text = v.name
@@ -529,10 +565,13 @@ class MobileSearchActivity : AppCompatActivity() {
             holder.source.text = src
             holder.source.visibility = if (src.isBlank()) View.GONE else View.VISIBLE
 
-            val s = DoubanStore.scoreOf(v)
-            if (s.isBlank()) holder.score.visibility = View.GONE
-            else { holder.score.text = s; holder.score.visibility = View.VISIBLE }
+            bindScore(holder, v)
+            bindPoster(holder, v)
+            holder.row.setOnClickListener { onClick(v) }
+        }
 
+        /** 地址没变就不重新 load：Coil 新请求会先清空 ImageView，重复 load 就是闪 */
+        private fun bindPoster(holder: VH, v: Vod) {
             val raw = v.pic.ifBlank { DoubanStore.coverOf(v) }
             val net = NetUrl.parse(raw)
             if (net.url != holder.boundUrl) {
@@ -547,9 +586,11 @@ class MobileSearchActivity : AppCompatActivity() {
                     if (h.size > 0) headers(h)
                 }
             }
-            holder.row.setOnClickListener { onClick(v) }
         }
+
         override fun getItemCount() = items.size
+
+        private val PAYLOAD_BADGE = Any()
     }
 
     class VH(

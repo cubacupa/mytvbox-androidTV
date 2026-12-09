@@ -85,7 +85,18 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
     private lateinit var loadingBox: LinearLayout
 
     /** 豆瓣评分异步补全后刷新卡片角标 */
-    private val doubanListener: () -> Unit = { adapter.refreshDouban() }
+    private var badgeJob: Runnable? = null
+    private val doubanListener: () -> Unit = {
+        // 豆瓣是一条一条补回来的，每条都刷就是连着闪好几次；攒 250ms 一次，只刷一次角标
+        if (badgeJob == null) {
+            val r = Runnable {
+                badgeJob = null
+                adapter.refreshDouban()
+            }
+            badgeJob = r
+            postDelayed(r, 250)
+        }
+    }
 
     init {
         orientation = VERTICAL
@@ -98,6 +109,8 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
     }
 
     override fun onDetachedFromWindow() {
+        badgeJob?.let { removeCallbacks(it) }
+        badgeJob = null
         DoubanStore.removeListener(doubanListener)
         super.onDetachedFromWindow()
     }
@@ -192,6 +205,9 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
             adapter = this@MobileVodView.adapter
             clipToPadding = false
             setPadding(MUi.dp(ctx, 10), 0, MUi.dp(ctx, 10), MUi.dp(ctx, 16))
+            // 豆瓣评分一批批补回来会多次局部刷新。默认动画会给每个卡片做「旧图淡出 + 新图淡入」，
+            // 整屏叠在一起看就是海报墙在闪；关掉变更动画，只走普通重绑。
+            (itemAnimator as? androidx.recyclerview.widget.SimpleItemAnimator)?.supportsChangeAnimations = false
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                     if (dy <= 0) return
@@ -605,7 +621,9 @@ internal class MobileVodView(private val activity: AppCompatActivity) :
                     return@launch
                 }
                 DoubanStore.warm(r.videos)
-                setItems(items + r.videos)
+                // 追加而不是整表重刷：翻页时不能把已经显示的整墙海报重新绑一遍
+                items += r.videos
+                adapter.append(r.videos)
                 page = next
                 if (r.openEnded) openEnded = true else pageCount = r.pageCount.coerceAtLeast(page)
                 statusView.text = if (openEnded) {
@@ -669,8 +687,14 @@ internal class VodGridAdapter(private val onClick: (Vod) -> Unit) : RecyclerView
         items += list
         notifyItemRangeInserted(start, list.size)
     }
-    /** 只重绑可见项，评分/海报补全后刷新角标 */
-    fun refreshDouban() { notifyItemRangeChanged(0, items.size) }
+    /**
+     * 豆瓣评分/海报补全后刷新角标。
+     *
+     * 必须带 payload：不带 payload 的 notifyItemRangeChanged 会被 RecyclerView 当成「内容变更」，
+     * 走 DefaultItemAnimator 的淡出淡入，并把每一格重新绑成新的 ViewHolder——海报被清空重下，
+     * 一屏叠起来就是海报墙连续闪好几次。带 payload 后只做轻量更新，图片一个都不动。
+     */
+    fun refreshDouban() = notifyItemRangeChanged(0, items.size, PAYLOAD_BADGE)
 
     /** ImageView 上当前挂着的地址：豆瓣补全反复触发重绑时，地址没变就不重新 load */
     class VH(
@@ -729,9 +753,18 @@ internal class VodGridAdapter(private val onClick: (Vod) -> Unit) : RecyclerView
         return VH(card, poster, name, remark, scoreBadge, "")
     }
 
-    override fun onBindViewHolder(holder: VH, position: Int) {
+    /** 带 payload 的局部刷新：只换角标；海报本来没有、这次补到了才补一张 */
+    override fun onBindViewHolder(holder: VH, position: Int, payloads: MutableList<Any>) {
+        if (payloads.isEmpty()) {
+            onBindViewHolder(holder, position)
+            return
+        }
         val v = items[position]
-        holder.name.text = v.name
+        bindBadge(holder, v)
+        bindPoster(holder, v)
+    }
+
+    private fun bindBadge(holder: VH, v: Vod) {
         val score = DoubanStore.scoreOf(v)
         if (score.isBlank()) {
             holder.scoreBadge.visibility = View.GONE
@@ -739,12 +772,25 @@ internal class VodGridAdapter(private val onClick: (Vod) -> Unit) : RecyclerView
             holder.scoreBadge.text = score
             holder.scoreBadge.visibility = View.VISIBLE
         }
+    }
+
+    override fun onBindViewHolder(holder: VH, position: Int) {
+        val v = items[position]
+        holder.name.text = v.name
+        bindBadge(holder, v)
         holder.remark.text = v.remark.ifBlank { v.year }
         holder.remark.setTextColor(MUi.color(holder.view.context, R.color.m_text_3))
+        bindPoster(holder, v)
+        holder.view.setOnClickListener { onClick(v) }
+    }
+
+    /**
+     * 海报只在地址真变了才重新 load。Coil 每次新请求都会先把 ImageView 清空，
+     * 同一张图重复 load 就是「黑一下再出来」，一屏叠起来就是闪。
+     */
+    private fun bindPoster(holder: VH, v: Vod) {
         val raw = v.pic.ifBlank { DoubanStore.coverOf(v) }
         val net = com.cubacupa.mytvbox.NetUrl.parse(raw)
-        // 豆瓣每补回一个分数/海报都会通知重绑。地址没变就别再 load，
-        // 否则 Coil 每次都把 drawable 清空再填，肉眼就是列表一直闪。
         if (net.url != holder.boundUrl) {
             holder.boundUrl = net.url
             if (net.url.isBlank()) holder.poster.setImageDrawable(null)
@@ -757,8 +803,12 @@ internal class VodGridAdapter(private val onClick: (Vod) -> Unit) : RecyclerView
                 if (h.size > 0) headers(h)
             }
         }
-        holder.view.setOnClickListener { onClick(v) }
     }
 
     override fun getItemCount() = items.size
+
+    private companion object {
+        /** 局部刷新标记：只要角标，不重绑海报 */
+        val PAYLOAD_BADGE = Any()
+    }
 }

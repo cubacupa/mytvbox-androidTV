@@ -8,8 +8,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
+import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -23,6 +25,35 @@ import kotlinx.coroutines.CancellationException
 object PlayerEngine {
 
     private const val TAG = "engine"
+
+    /**
+     * 分片签名透传。
+     *
+     * 一批「秒播」站的 m3u8 索引地址带整套签名（pid/uk/sign/ip/t），但 playlist 里每个分片
+     * 写成裸绝对路径（/m3u8/xxx/seg_000000.ts），播放器按 RFC 解析相对地址会把 query 丢掉。
+     * 这类 CDN 对不带签名的分片不返回 403，而是把速度压到 1KB/s——表现就是时长读到了、
+     * 画面永远停在 0:00。原版 TVBox 靠本地 Go 代理重写分片地址，这里用请求拦截补上。
+     *
+     * 只在「索引地址本身带 query 且以 .m3u8 结尾」时登记，只补同 host、自己不带参数的请求。
+     */
+    private val hlsQuery = HashMap<String, String>()
+
+    private fun rememberHlsQuery(url: String) {
+        val u = try { Uri.parse(url) } catch (e: Throwable) { return }
+        if (!u.path.orEmpty().endsWith(".m3u8", ignoreCase = true)) return
+        val q = u.encodedQuery ?: return
+        val h = u.host ?: return
+        synchronized(hlsQuery) { hlsQuery[h] = q }
+    }
+
+    private fun passHlsQuery(spec: DataSpec): DataSpec {
+        val u = spec.uri
+        if (!u.scheme.orEmpty().startsWith("http", ignoreCase = true)) return spec
+        if (!u.encodedQuery.isNullOrEmpty()) return spec
+        val h = u.host ?: return spec
+        val q = synchronized(hlsQuery) { hlsQuery[h] } ?: return spec
+        return spec.withUri(u.buildUpon().encodedQuery(q).build())
+    }
 
     /** 源站对 UA 很敏感：okhttp 默认 UA 常被吃回错误页，桌面 Chrome UA 命中率最高 */
     const val UA =
@@ -75,7 +106,11 @@ object PlayerEngine {
         return ExoPlayer.Builder(ctx)
             .setAudioAttributes(attrs, true)
             .setLoadControl(load)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(DefaultDataSource.Factory(ctx, http)))
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(
+                    ResolvingDataSource.Factory(DefaultDataSource.Factory(ctx, http)) { spec -> passHlsQuery(spec) },
+                ),
+            )
             .build()
     }
 
@@ -85,6 +120,8 @@ object PlayerEngine {
      */
     fun item(url: String, title: String = "", kind: String = ""): MediaItem {
         val net = NetUrl.parse(url)
+        // 记住这一集 m3u8 的签名参数，分片请求要跟着带（见 passHlsQuery）
+        rememberHlsQuery(net.url)
         val b = MediaItem.Builder().setUri(Uri.parse(net.url))
         mimeOf(net.url, kind)?.let { b.setMimeType(it) }
         if (title.isNotBlank()) {
