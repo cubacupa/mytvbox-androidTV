@@ -376,7 +376,7 @@ class PlayLauncher(
          * 代理在手机上没起（端口甚至是 -1），但真实地址就在 url 参数里，解出来直接用。
          * 不是这种本机代理地址返回 null。
          */
-        private fun unwrapLocalProxy(raw: String): String? {
+        fun unwrapLocalProxy(raw: String): String? {
             if (!raw.contains("127.0.0.1") && !raw.contains("localhost")) return null
             val q = raw.substringAfter('?', "")
             if (q.isBlank()) return null

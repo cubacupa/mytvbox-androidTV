@@ -179,6 +179,9 @@ object PlayerEngine {
                 Trace.e(TAG, "spider.play 失败：${e.message}")
             }
         }
+        // 插件可能把真实地址封在 127.0.0.1 的本机 Go 代理里（手机上根本没起这个代理），
+        // 首集在 PlayLauncher 里解过，切集也必须解，否则会拿 127.0.0.1:9978 去嗅探 → 连不上
+        PlayLauncher.unwrapLocalProxy(page)?.let { page = it }
         val net = NetUrl.parse(page)
         val headers = net.headers + extra
         if (parse == "1" || !looksDirect(net.url)) {
